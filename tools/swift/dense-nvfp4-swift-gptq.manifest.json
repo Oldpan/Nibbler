@@ -1,0 +1,1218 @@
+{
+ "side_file": "dense-nvfp4-swift-gptq.safetensors",
+ "size": 587682128,
+ "sha256": "d9631ed1386c3f7886c8cda09e8931e4bb070e7b31bca56a9b29f63535cb7fb8",
+ "method": "Hessian-weighted E4M3 scale search, then GPTQ (static act order, fixed natural 16-blocks)",
+ "params": {
+  "damp": 0.1,
+  "block": 128,
+  "scale_code_offsets": [
+   -4,
+   -3,
+   -2,
+   -1,
+   0,
+   1
+  ],
+  "scale2": "amax/(6*448) per group",
+  "scale2_groups": "GDN in_proj [a;b;qkv;z] one; others own"
+ },
+ "hessians": {
+  "dirs": [
+   "hess_A",
+   "hess_B"
+  ],
+  "rows": 1136535
+ },
+ "calibration": {
+  "corpus": "dense_w4 calibration corpus, text that may be published (Nibbler tools/w4cal/corpus.py)",
+  "date": "2026-12-10",
+  "format": "UTF-8 documents separated by a line holding only 0x1E; tests/gate/w4_calib reads each in pieces of at most 8192 tokens, special tokens parsed",
+  "tokens_counted_by": "Nibbler /tokenize (Qwen4 tokenizer)",
+  "max_doc_chars": 24000,
+  "seed": 20261222,
+  "excluded": [
+   "Nibbler tests/golden and tests/gate/ref (the quality gate's held-out set)",
+   "any transcript, user document or repository other than those listed under sources"
+  ],
+  "scrub": "repository files and generated text: home folder paths -> <home>, private IPv4 addresses -> <lan-address>, e-mail addresses -> <email>",
+  "generation": {
+   "server": "Nibbler (dense_w4 off)",
+   "model": "Qwen4-35B-A3B NVFP4",
+   "date": "2026-12-10",
+   "tool": "Nibbler tools/w4cal/generate.py",
+   "seed": 20261222,
+   "counts": {
+    "code": 210,
+    "snippet": 65,
+    "think": 60,
+    "prose": 75,
+    "de": 70,
+    "zh": 75,
+    "agent": 45
+   },
+   "agent_steps": 8
+  },
+  "sources": {
+   "python_stdlib": {
+    "what": "Python's standard library sources (Lib/*.py, read as text)",
+    "license": "PSF-2.0",
+    "python": "3.14.6",
+    "files": [
+     "Lib/argparse.py",
+     "Lib/asyncio/queues.py",
+     "Lib/asyncio/tasks.py",
+     "Lib/asyncio/trsock.py",
+     "Lib/concurrent/futures/_base.py",
+     "Lib/concurrent/futures/process.py",
+     "Lib/ctypes/wintypes.py",
+     "Lib/curses/has_key.py",
+     "Lib/dataclasses.py",
+     "Lib/email/_parseaddr.py",
+     "Lib/encodings/__init__.py",
+     "Lib/encodings/base64_codec.py",
+     "Lib/encodings/charmap.py",
+     "Lib/encodings/cp775.py",
+     "Lib/encodings/cp850.py",
+     "Lib/encodings/cp862.py",
+     "Lib/encodings/euc_jisx0213.py",
+     "Lib/encodings/iso8859_11.py",
+     "Lib/encodings/mac_arabic.py",
+     "Lib/encodings/utf_32_be.py",
+     "Lib/idlelib/searchbase.py",
+     "Lib/pdb.py",
+     "Lib/profile.py",
+     "Lib/pty.py",
+     "Lib/runpy.py",
+     "Lib/token.py",
+     "Lib/turtledemo/rosette.py",
+     "Lib/wsgiref/types.py"
+    ],
+    "docs": 45,
+    "chars": 665974,
+    "tokens": 189415
+   },
+   "python_pydoc_topics": {
+    "what": "Python's pydoc topics (Lib/pydoc_data/topics.py, read as a literal)",
+    "license": "PSF-2.0",
+    "python": "3.14.6",
+    "topics": [
+     "assignment",
+     "assignment-expressions",
+     "async",
+     "atom-identifiers",
+     "atom-literals",
+     "attribute-access",
+     "augassign",
+     "await",
+     "binary",
+     "bltin-code-objects",
+     "bltin-ellipsis-object",
+     "bltin-null-object",
+     "bltin-type-objects",
+     "booleans",
+     "break",
+     "comparisons",
+     "customization",
+     "debugger",
+     "del",
+     "dict",
+     "dynamic-features",
+     "execmodel",
+     "floating",
+     "formatstrings",
+     "id-classes",
+     "identifiers",
+     "if",
+     "imaginary",
+     "in",
+     "integers",
+     "lambda",
+     "lists",
+     "naming",
+     "operator-summary",
+     "pass",
+     "return",
+     "slicings",
+     "specialattrs",
+     "string-methods",
+     "strings",
+     "subscriptions",
+     "truth",
+     "try",
+     "typesmapping",
+     "typesmodules",
+     "typesseq",
+     "typesseq-mutable",
+     "unary",
+     "while",
+     "with",
+     "yield"
+    ],
+    "docs": 53,
+    "chars": 305665,
+    "tokens": 75253
+   },
+   "nibbler_code": {
+    "what": "Nibbler source code, files tracked by git, home paths / LAN addresses / e-mail addresses scrubbed",
+    "license": "MIT",
+    "commit": "1c78adb3f9f59d90eba9a87af57d33f00a1b1418",
+    "files": [
+     "lab/graph/graph.cu",
+     "src/engine/mrope.h",
+     "src/json/dump.cpp",
+     "src/json/simd.h",
+     "src/kern/gdn/CMakeLists.txt",
+     "src/kern/moe/moe.h",
+     "src/kern/prod/prod.h",
+     "src/kern/prod/tile_core.cuh",
+     "src/kern/qsa/CMakeLists.txt",
+     "src/load/loader.cpp",
+     "src/media/media.h",
+     "src/media/video.cpp",
+     "src/server/generate.cpp",
+     "src/server/main.cpp",
+     "src/server/tool_order.cpp",
+     "src/text/gen_unicode_tables.py",
+     "tests/gate/moe8_tests.cu",
+     "tests/kern/draft/draft_tests.cu",
+     "tests/kern/draft/tree_sim.cpp",
+     "tests/net/support.h",
+     "tests/server/agents_tests.cpp",
+     "tests/text/speed.cpp",
+     "tests/vision/tower_test.cpp",
+     "tools/qsa_shared_select.py",
+     "tools/ref/mrope_positions_check.py",
+     "tools/ref/mrope_ref.py",
+     "tools/ref/vision_fixtures.py"
+    ],
+    "docs": 35,
+    "chars": 457109,
+    "tokens": 145444
+   },
+   "nibbler_docs": {
+    "what": "Nibbler documentation (Markdown), files tracked by git, home paths / LAN addresses / e-mail addresses scrubbed",
+    "license": "MIT",
+    "commit": "1c78adb3f9f59d90eba9a87af57d33f00a1b1418",
+    "files": [
+     "BENCHMARKS.md",
+     "docs/research/qsa-deep-select.md",
+     "docs/research/qsa-shared-select.md",
+     "docs/spec/03-attention-qsa.md",
+     "docs/spec/10-gpu-instructions.md",
+     "docs/spec/15-platform.md",
+     "installer/hf/README.md"
+    ],
+    "docs": 14,
+    "chars": 300201,
+    "tokens": 102095
+   },
+   "generated_agent": {
+    "what": "conversations the model wrote itself (generate.py, category agent)",
+    "license": "model output",
+    "conversations": 19,
+    "requests": 131,
+    "model_tokens": 29502,
+    "thinking": {
+     "high": 10,
+     "off": 9
+    },
+    "languages": {
+     "de": 3,
+     "en": 14,
+     "zh": 2
+    },
+    "tool_requests": 19,
+    "docs": 31,
+    "chars": 517319,
+    "tokens": 158511
+   },
+   "generated_code": {
+    "what": "conversations the model wrote itself (generate.py, category code)",
+    "license": "model output",
+    "conversations": 79,
+    "requests": 132,
+    "model_tokens": 164183,
+    "thinking": {
+     "high": 31,
+     "low": 8,
+     "off": 40
+    },
+    "languages": {
+     "en": 79
+    },
+    "tool_requests": 20,
+    "docs": 83,
+    "chars": 701277,
+    "tokens": 188014
+   },
+   "generated_de": {
+    "what": "conversations the model wrote itself (generate.py, category de)",
+    "license": "model output",
+    "conversations": 32,
+    "requests": 37,
+    "model_tokens": 32351,
+    "thinking": {
+     "high": 12,
+     "low": 1,
+     "off": 19
+    },
+    "languages": {
+     "de": 32
+    },
+    "tool_requests": 9,
+    "docs": 32,
+    "chars": 156986,
+    "tokens": 42357
+   },
+   "generated_prose": {
+    "what": "conversations the model wrote itself (generate.py, category prose)",
+    "license": "model output",
+    "conversations": 32,
+    "requests": 37,
+    "model_tokens": 33882,
+    "thinking": {
+     "high": 12,
+     "low": 1,
+     "off": 19
+    },
+    "languages": {
+     "en": 32
+    },
+    "tool_requests": 9,
+    "docs": 32,
+    "chars": 175431,
+    "tokens": 43881
+   },
+   "generated_snippet": {
+    "what": "conversations the model wrote itself (generate.py, category snippet)",
+    "license": "model output",
+    "conversations": 33,
+    "requests": 44,
+    "model_tokens": 47931,
+    "thinking": {
+     "high": 11,
+     "low": 3,
+     "off": 19
+    },
+    "languages": {
+     "de": 4,
+     "en": 27,
+     "zh": 2
+    },
+    "tool_requests": 8,
+    "docs": 33,
+    "chars": 271843,
+    "tokens": 73104
+   },
+   "generated_think": {
+    "what": "conversations the model wrote itself (generate.py, category think)",
+    "license": "model output",
+    "conversations": 21,
+    "requests": 48,
+    "model_tokens": 70192,
+    "thinking": {
+     "high": 18,
+     "xhigh": 3
+    },
+    "languages": {
+     "en": 21
+    },
+    "tool_requests": 9,
+    "docs": 22,
+    "chars": 284047,
+    "tokens": 78802
+   },
+   "generated_zh": {
+    "what": "conversations the model wrote itself (generate.py, category zh)",
+    "license": "model output",
+    "conversations": 24,
+    "requests": 28,
+    "model_tokens": 34578,
+    "thinking": {
+     "high": 4,
+     "low": 1,
+     "off": 19
+    },
+    "languages": {
+     "zh": 24
+    },
+    "tool_requests": 4,
+    "docs": 24,
+    "chars": 107612,
+    "tokens": 39659
+   }
+  },
+  "split": {
+   "A": {
+    "file": "corpus_A.txt",
+    "bytes": 2049070,
+    "sha256": "a75c56fcec5153fc722e3f3dca9c6c9a3cbfd7dc212fabc6d7f891f9827ea399",
+    "docs": 215,
+    "chars": 2016403,
+    "tokens": 567214,
+    "by_source": {
+     "generated_agent": {
+      "docs": 18,
+      "chars": 256490,
+      "tokens": 76034
+     },
+     "generated_code": {
+      "docs": 42,
+      "chars": 352712,
+      "tokens": 92837
+     },
+     "generated_de": {
+      "docs": 17,
+      "chars": 75230,
+      "tokens": 20617
+     },
+     "generated_prose": {
+      "docs": 17,
+      "chars": 89871,
+      "tokens": 22550
+     },
+     "generated_snippet": {
+      "docs": 17,
+      "chars": 136614,
+      "tokens": 37126
+     },
+     "generated_think": {
+      "docs": 11,
+      "chars": 150363,
+      "tokens": 40930
+     },
+     "generated_zh": {
+      "docs": 11,
+      "chars": 52035,
+      "tokens": 19592
+     },
+     "nibbler_code": {
+      "docs": 16,
+      "chars": 222527,
+      "tokens": 70819
+     },
+     "nibbler_docs": {
+      "docs": 7,
+      "chars": 166091,
+      "tokens": 52611
+     },
+     "python_pydoc_topics": {
+      "docs": 34,
+      "chars": 155883,
+      "tokens": 37006
+     },
+     "python_stdlib": {
+      "docs": 25,
+      "chars": 358587,
+      "tokens": 97092
+     }
+    }
+   },
+   "B": {
+    "file": "corpus_B.txt",
+    "bytes": 1965438,
+    "sha256": "a63ff3cb97d97ded356fee57c596b95e6aeb541daf094a9834699e624ec0963c",
+    "docs": 189,
+    "chars": 1927061,
+    "tokens": 569321,
+    "by_source": {
+     "generated_agent": {
+      "docs": 13,
+      "chars": 260829,
+      "tokens": 82477
+     },
+     "generated_code": {
+      "docs": 41,
+      "chars": 348565,
+      "tokens": 95177
+     },
+     "generated_de": {
+      "docs": 15,
+      "chars": 81756,
+      "tokens": 21740
+     },
+     "generated_prose": {
+      "docs": 15,
+      "chars": 85560,
+      "tokens": 21331
+     },
+     "generated_snippet": {
+      "docs": 16,
+      "chars": 135229,
+      "tokens": 35978
+     },
+     "generated_think": {
+      "docs": 11,
+      "chars": 133684,
+      "tokens": 37872
+     },
+     "generated_zh": {
+      "docs": 13,
+      "chars": 55577,
+      "tokens": 20067
+     },
+     "nibbler_code": {
+      "docs": 19,
+      "chars": 234582,
+      "tokens": 74625
+     },
+     "nibbler_docs": {
+      "docs": 7,
+      "chars": 134110,
+      "tokens": 49484
+     },
+     "python_pydoc_topics": {
+      "docs": 19,
+      "chars": 149782,
+      "tokens": 38247
+     },
+     "python_stdlib": {
+      "docs": 20,
+      "chars": 307387,
+      "tokens": 92323
+     }
+    }
+   }
+  },
+  "sha256": "0ea7ba0d2f77ef661975364bff461ee96e9b8a023d140248c9dbad10b847abcd",
+  "docs": 404,
+  "chars": 3943464,
+  "tokens": 1136535
+ },
+ "source": "Swift-Qwen4-35B-A3B-NVFP4-Fused",
+ "tool": "Nibbler tools/w4cal/w4cal.py",
+ "matrices": [
+  {
+   "type": "gdn_in",
+   "layer": 0,
+   "names": [
+    "model.language_model.layers.0.linear_attn.in_proj_a",
+    "model.language_model.layers.0.linear_attn.in_proj_b",
+    "model.language_model.layers.0.linear_attn.in_proj_qkv",
+    "model.language_model.layers.0.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0012788318563252687
+  },
+  {
+   "type": "gdn_in",
+   "layer": 1,
+   "names": [
+    "model.language_model.layers.1.linear_attn.in_proj_a",
+    "model.language_model.layers.1.linear_attn.in_proj_b",
+    "model.language_model.layers.1.linear_attn.in_proj_qkv",
+    "model.language_model.layers.1.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0006016322295181453
+  },
+  {
+   "type": "gdn_in",
+   "layer": 2,
+   "names": [
+    "model.language_model.layers.2.linear_attn.in_proj_a",
+    "model.language_model.layers.2.linear_attn.in_proj_b",
+    "model.language_model.layers.2.linear_attn.in_proj_qkv",
+    "model.language_model.layers.2.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.00036330451257526875
+  },
+  {
+   "type": "gdn_in",
+   "layer": 4,
+   "names": [
+    "model.language_model.layers.4.linear_attn.in_proj_a",
+    "model.language_model.layers.4.linear_attn.in_proj_b",
+    "model.language_model.layers.4.linear_attn.in_proj_qkv",
+    "model.language_model.layers.4.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005522228311747313
+  },
+  {
+   "type": "gdn_in",
+   "layer": 5,
+   "names": [
+    "model.language_model.layers.5.linear_attn.in_proj_a",
+    "model.language_model.layers.5.linear_attn.in_proj_b",
+    "model.language_model.layers.5.linear_attn.in_proj_qkv",
+    "model.language_model.layers.5.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.00042143321479670703
+  },
+  {
+   "type": "gdn_in",
+   "layer": 6,
+   "names": [
+    "model.language_model.layers.6.linear_attn.in_proj_a",
+    "model.language_model.layers.6.linear_attn.in_proj_b",
+    "model.language_model.layers.6.linear_attn.in_proj_qkv",
+    "model.language_model.layers.6.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005144391907379031
+  },
+  {
+   "type": "gdn_in",
+   "layer": 8,
+   "names": [
+    "model.language_model.layers.8.linear_attn.in_proj_a",
+    "model.language_model.layers.8.linear_attn.in_proj_b",
+    "model.language_model.layers.8.linear_attn.in_proj_qkv",
+    "model.language_model.layers.8.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0004795619461219758
+  },
+  {
+   "type": "gdn_in",
+   "layer": 9,
+   "names": [
+    "model.language_model.layers.9.linear_attn.in_proj_a",
+    "model.language_model.layers.9.linear_attn.in_proj_b",
+    "model.language_model.layers.9.linear_attn.in_proj_qkv",
+    "model.language_model.layers.9.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.00043305897270329297
+  },
+  {
+   "type": "gdn_in",
+   "layer": 10,
+   "names": [
+    "model.language_model.layers.10.linear_attn.in_proj_a",
+    "model.language_model.layers.10.linear_attn.in_proj_b",
+    "model.language_model.layers.10.linear_attn.in_proj_qkv",
+    "model.language_model.layers.10.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.00042143321479670703
+  },
+  {
+   "type": "gdn_in",
+   "layer": 12,
+   "names": [
+    "model.language_model.layers.12.linear_attn.in_proj_a",
+    "model.language_model.layers.12.linear_attn.in_proj_b",
+    "model.language_model.layers.12.linear_attn.in_proj_qkv",
+    "model.language_model.layers.12.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0004359653976280242
+  },
+  {
+   "type": "gdn_in",
+   "layer": 13,
+   "names": [
+    "model.language_model.layers.13.linear_attn.in_proj_a",
+    "model.language_model.layers.13.linear_attn.in_proj_b",
+    "model.language_model.layers.13.linear_attn.in_proj_qkv",
+    "model.language_model.layers.13.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0004737490671686828
+  },
+  {
+   "type": "gdn_in",
+   "layer": 14,
+   "names": [
+    "model.language_model.layers.14.linear_attn.in_proj_a",
+    "model.language_model.layers.14.linear_attn.in_proj_b",
+    "model.language_model.layers.14.linear_attn.in_proj_qkv",
+    "model.language_model.layers.14.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005115327658131719
+  },
+  {
+   "type": "gdn_in",
+   "layer": 16,
+   "names": [
+    "model.language_model.layers.16.linear_attn.in_proj_a",
+    "model.language_model.layers.16.linear_attn.in_proj_b",
+    "model.language_model.layers.16.linear_attn.in_proj_qkv",
+    "model.language_model.layers.16.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005841936217620969
+  },
+  {
+   "type": "gdn_in",
+   "layer": 17,
+   "names": [
+    "model.language_model.layers.17.linear_attn.in_proj_a",
+    "model.language_model.layers.17.linear_attn.in_proj_b",
+    "model.language_model.layers.17.linear_attn.in_proj_qkv",
+    "model.language_model.layers.17.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.001087007112801075
+  },
+  {
+   "type": "gdn_in",
+   "layer": 18,
+   "names": [
+    "model.language_model.layers.18.linear_attn.in_proj_a",
+    "model.language_model.layers.18.linear_attn.in_proj_b",
+    "model.language_model.layers.18.linear_attn.in_proj_qkv",
+    "model.language_model.layers.18.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005231584655120969
+  },
+  {
+   "type": "gdn_in",
+   "layer": 20,
+   "names": [
+    "model.language_model.layers.20.linear_attn.in_proj_a",
+    "model.language_model.layers.20.linear_attn.in_proj_b",
+    "model.language_model.layers.20.linear_attn.in_proj_qkv",
+    "model.language_model.layers.20.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0004970005829818547
+  },
+  {
+   "type": "gdn_in",
+   "layer": 21,
+   "names": [
+    "model.language_model.layers.21.linear_attn.in_proj_a",
+    "model.language_model.layers.21.linear_attn.in_proj_b",
+    "model.language_model.layers.21.linear_attn.in_proj_qkv",
+    "model.language_model.layers.21.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005289713735692203
+  },
+  {
+   "type": "gdn_in",
+   "layer": 22,
+   "names": [
+    "model.language_model.layers.22.linear_attn.in_proj_a",
+    "model.language_model.layers.22.linear_attn.in_proj_b",
+    "model.language_model.layers.22.linear_attn.in_proj_qkv",
+    "model.language_model.layers.22.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0004999070079065859
+  },
+  {
+   "type": "gdn_in",
+   "layer": 24,
+   "names": [
+    "model.language_model.layers.24.linear_attn.in_proj_a",
+    "model.language_model.layers.24.linear_attn.in_proj_b",
+    "model.language_model.layers.24.linear_attn.in_proj_qkv",
+    "model.language_model.layers.24.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005609421641565859
+  },
+  {
+   "type": "gdn_in",
+   "layer": 25,
+   "names": [
+    "model.language_model.layers.25.linear_attn.in_proj_a",
+    "model.language_model.layers.25.linear_attn.in_proj_b",
+    "model.language_model.layers.25.linear_attn.in_proj_qkv",
+    "model.language_model.layers.25.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0007062639342620969
+  },
+  {
+   "type": "gdn_in",
+   "layer": 26,
+   "names": [
+    "model.language_model.layers.26.linear_attn.in_proj_a",
+    "model.language_model.layers.26.linear_attn.in_proj_b",
+    "model.language_model.layers.26.linear_attn.in_proj_qkv",
+    "model.language_model.layers.26.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0007905506063252687
+  },
+  {
+   "type": "gdn_in",
+   "layer": 28,
+   "names": [
+    "model.language_model.layers.28.linear_attn.in_proj_a",
+    "model.language_model.layers.28.linear_attn.in_proj_b",
+    "model.language_model.layers.28.linear_attn.in_proj_qkv",
+    "model.language_model.layers.28.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005435035564005375
+  },
+  {
+   "type": "gdn_in",
+   "layer": 29,
+   "names": [
+    "model.language_model.layers.29.linear_attn.in_proj_a",
+    "model.language_model.layers.29.linear_attn.in_proj_b",
+    "model.language_model.layers.29.linear_attn.in_proj_qkv",
+    "model.language_model.layers.29.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0006655738689005375
+  },
+  {
+   "type": "gdn_in",
+   "layer": 30,
+   "names": [
+    "model.language_model.layers.30.linear_attn.in_proj_a",
+    "model.language_model.layers.30.linear_attn.in_proj_b",
+    "model.language_model.layers.30.linear_attn.in_proj_qkv",
+    "model.language_model.layers.30.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0009649367420934141
+  },
+  {
+   "type": "gdn_in",
+   "layer": 32,
+   "names": [
+    "model.language_model.layers.32.linear_attn.in_proj_a",
+    "model.language_model.layers.32.linear_attn.in_proj_b",
+    "model.language_model.layers.32.linear_attn.in_proj_qkv",
+    "model.language_model.layers.32.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0007382347248494625
+  },
+  {
+   "type": "gdn_in",
+   "layer": 33,
+   "names": [
+    "model.language_model.layers.33.linear_attn.in_proj_a",
+    "model.language_model.layers.33.linear_attn.in_proj_b",
+    "model.language_model.layers.33.linear_attn.in_proj_qkv",
+    "model.language_model.layers.33.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0005057198577560484
+  },
+  {
+   "type": "gdn_in",
+   "layer": 34,
+   "names": [
+    "model.language_model.layers.34.linear_attn.in_proj_a",
+    "model.language_model.layers.34.linear_attn.in_proj_b",
+    "model.language_model.layers.34.linear_attn.in_proj_qkv",
+    "model.language_model.layers.34.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0006510416860692203
+  },
+  {
+   "type": "gdn_in",
+   "layer": 36,
+   "names": [
+    "model.language_model.layers.36.linear_attn.in_proj_a",
+    "model.language_model.layers.36.linear_attn.in_proj_b",
+    "model.language_model.layers.36.linear_attn.in_proj_qkv",
+    "model.language_model.layers.36.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0007062639342620969
+  },
+  {
+   "type": "gdn_in",
+   "layer": 37,
+   "names": [
+    "model.language_model.layers.37.linear_attn.in_proj_a",
+    "model.language_model.layers.37.linear_attn.in_proj_b",
+    "model.language_model.layers.37.linear_attn.in_proj_qkv",
+    "model.language_model.layers.37.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0010405040811747313
+  },
+  {
+   "type": "gdn_in",
+   "layer": 38,
+   "names": [
+    "model.language_model.layers.38.linear_attn.in_proj_a",
+    "model.language_model.layers.38.linear_attn.in_proj_b",
+    "model.language_model.layers.38.linear_attn.in_proj_qkv",
+    "model.language_model.layers.38.linear_attn.in_proj_z"
+   ],
+   "scale2": 0.0006975446594879031
+  },
+  {
+   "type": "attn_q",
+   "layer": 3,
+   "names": [
+    "model.language_model.layers.3.self_attn.q_proj"
+   ],
+   "scale2": 0.0004417782765813172
+  },
+  {
+   "type": "attn_q",
+   "layer": 7,
+   "names": [
+    "model.language_model.layers.7.self_attn.q_proj"
+   ],
+   "scale2": 0.0006277901702560484
+  },
+  {
+   "type": "attn_q",
+   "layer": 11,
+   "names": [
+    "model.language_model.layers.11.self_attn.q_proj"
+   ],
+   "scale2": 0.0004359653976280242
+  },
+  {
+   "type": "attn_q",
+   "layer": 15,
+   "names": [
+    "model.language_model.layers.15.self_attn.q_proj"
+   ],
+   "scale2": 0.00048828125
+  },
+  {
+   "type": "attn_q",
+   "layer": 19,
+   "names": [
+    "model.language_model.layers.19.self_attn.q_proj"
+   ],
+   "scale2": 0.00037057060399092734
+  },
+  {
+   "type": "attn_q",
+   "layer": 23,
+   "names": [
+    "model.language_model.layers.23.self_attn.q_proj"
+   ],
+   "scale2": 0.0004650297632906586
+  },
+  {
+   "type": "attn_q",
+   "layer": 27,
+   "names": [
+    "model.language_model.layers.27.self_attn.q_proj"
+   ],
+   "scale2": 0.00043015251867473125
+  },
+  {
+   "type": "attn_q",
+   "layer": 31,
+   "names": [
+    "model.language_model.layers.31.self_attn.q_proj"
+   ],
+   "scale2": 0.00046793618821538985
+  },
+  {
+   "type": "attn_q",
+   "layer": 35,
+   "names": [
+    "model.language_model.layers.35.self_attn.q_proj"
+   ],
+   "scale2": 0.00043887185165658593
+  },
+  {
+   "type": "attn_q",
+   "layer": 39,
+   "names": [
+    "model.language_model.layers.39.self_attn.q_proj"
+   ],
+   "scale2": 0.00048828125
+  },
+  {
+   "type": "attn_k",
+   "layer": 3,
+   "names": [
+    "model.language_model.layers.3.self_attn.k_proj"
+   ],
+   "scale2": 0.0003516787546686828
+  },
+  {
+   "type": "attn_k",
+   "layer": 7,
+   "names": [
+    "model.language_model.layers.7.self_attn.k_proj"
+   ],
+   "scale2": 0.0001569475425640121
+  },
+  {
+   "type": "attn_k",
+   "layer": 11,
+   "names": [
+    "model.language_model.layers.11.self_attn.k_proj"
+   ],
+   "scale2": 0.00023106166918296367
+  },
+  {
+   "type": "attn_k",
+   "layer": 15,
+   "names": [
+    "model.language_model.layers.15.self_attn.k_proj"
+   ],
+   "scale2": 0.00024850029149092734
+  },
+  {
+   "type": "attn_k",
+   "layer": 19,
+   "names": [
+    "model.language_model.layers.19.self_attn.k_proj"
+   ],
+   "scale2": 0.00030226935632526875
+  },
+  {
+   "type": "attn_k",
+   "layer": 23,
+   "names": [
+    "model.language_model.layers.23.self_attn.k_proj"
+   ],
+   "scale2": 0.00037202381645329297
+  },
+  {
+   "type": "attn_k",
+   "layer": 27,
+   "names": [
+    "model.language_model.layers.27.self_attn.k_proj"
+   ],
+   "scale2": 0.00027029853663407266
+  },
+  {
+   "type": "attn_k",
+   "layer": 31,
+   "names": [
+    "model.language_model.layers.31.self_attn.k_proj"
+   ],
+   "scale2": 0.00040690103196538985
+  },
+  {
+   "type": "attn_k",
+   "layer": 35,
+   "names": [
+    "model.language_model.layers.35.self_attn.k_proj"
+   ],
+   "scale2": 0.00023542132112197578
+  },
+  {
+   "type": "attn_k",
+   "layer": 39,
+   "names": [
+    "model.language_model.layers.39.self_attn.k_proj"
+   ],
+   "scale2": 0.00022815522970631719
+  },
+  {
+   "type": "attn_v",
+   "layer": 3,
+   "names": [
+    "model.language_model.layers.3.self_attn.v_proj"
+   ],
+   "scale2": 0.00037783669540658593
+  },
+  {
+   "type": "attn_v",
+   "layer": 7,
+   "names": [
+    "model.language_model.layers.7.self_attn.v_proj"
+   ],
+   "scale2": 0.00034586587571538985
+  },
+  {
+   "type": "attn_v",
+   "layer": 11,
+   "names": [
+    "model.language_model.layers.11.self_attn.v_proj"
+   ],
+   "scale2": 0.00044468470150604844
+  },
+  {
+   "type": "attn_v",
+   "layer": 15,
+   "names": [
+    "model.language_model.layers.15.self_attn.v_proj"
+   ],
+   "scale2": 0.0005783807719126344
+  },
+  {
+   "type": "attn_v",
+   "layer": 19,
+   "names": [
+    "model.language_model.layers.19.self_attn.v_proj"
+   ],
+   "scale2": 0.0005464099813252687
+  },
+  {
+   "type": "attn_v",
+   "layer": 23,
+   "names": [
+    "model.language_model.layers.23.self_attn.v_proj"
+   ],
+   "scale2": 0.0007847376982681453
+  },
+  {
+   "type": "attn_v",
+   "layer": 27,
+   "names": [
+    "model.language_model.layers.27.self_attn.v_proj"
+   ],
+   "scale2": 0.0006365095032379031
+  },
+  {
+   "type": "attn_v",
+   "layer": 31,
+   "names": [
+    "model.language_model.layers.31.self_attn.v_proj"
+   ],
+   "scale2": 0.0009765625
+  },
+  {
+   "type": "attn_v",
+   "layer": 35,
+   "names": [
+    "model.language_model.layers.35.self_attn.v_proj"
+   ],
+   "scale2": 0.0006394159281626344
+  },
+  {
+   "type": "attn_v",
+   "layer": 39,
+   "names": [
+    "model.language_model.layers.39.self_attn.v_proj"
+   ],
+   "scale2": 0.0006859189015813172
+  },
+  {
+   "type": "attn_ik",
+   "layer": 3,
+   "names": [
+    "model.language_model.layers.3.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00033278693445026875
+  },
+  {
+   "type": "attn_ik",
+   "layer": 7,
+   "names": [
+    "model.language_model.layers.7.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00030808220617473125
+  },
+  {
+   "type": "attn_ik",
+   "layer": 11,
+   "names": [
+    "model.language_model.layers.11.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00045631045941263437
+  },
+  {
+   "type": "attn_ik",
+   "layer": 15,
+   "names": [
+    "model.language_model.layers.15.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00027029853663407266
+  },
+  {
+   "type": "attn_ik",
+   "layer": 19,
+   "names": [
+    "model.language_model.layers.19.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00025721959536895156
+  },
+  {
+   "type": "attn_ik",
+   "layer": 23,
+   "names": [
+    "model.language_model.layers.23.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00029500326490961015
+  },
+  {
+   "type": "attn_ik",
+   "layer": 27,
+   "names": [
+    "model.language_model.layers.27.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.0003662109375
+  },
+  {
+   "type": "attn_ik",
+   "layer": 31,
+   "names": [
+    "model.language_model.layers.31.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.0003197079640813172
+  },
+  {
+   "type": "attn_ik",
+   "layer": 35,
+   "names": [
+    "model.language_model.layers.35.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00036330451257526875
+  },
+  {
+   "type": "attn_ik",
+   "layer": 39,
+   "names": [
+    "model.language_model.layers.39.self_attn.indexer.index_qk_proj"
+   ],
+   "scale2": 0.00033133369288407266
+  },
+  {
+   "type": "attn_o",
+   "layer": 3,
+   "names": [
+    "model.language_model.layers.3.self_attn.o_proj"
+   ],
+   "scale2": 0.00047665549209341407
+  },
+  {
+   "type": "attn_o",
+   "layer": 7,
+   "names": [
+    "model.language_model.layers.7.self_attn.o_proj"
+   ],
+   "scale2": 0.0005376906483434141
+  },
+  {
+   "type": "attn_o",
+   "layer": 11,
+   "names": [
+    "model.language_model.layers.11.self_attn.o_proj"
+   ],
+   "scale2": 0.0004795619461219758
+  },
+  {
+   "type": "attn_o",
+   "layer": 15,
+   "names": [
+    "model.language_model.layers.15.self_attn.o_proj"
+   ],
+   "scale2": 0.0006248837453313172
+  },
+  {
+   "type": "attn_o",
+   "layer": 19,
+   "names": [
+    "model.language_model.layers.19.self_attn.o_proj"
+   ],
+   "scale2": 0.0005028134328313172
+  },
+  {
+   "type": "attn_o",
+   "layer": 23,
+   "names": [
+    "model.language_model.layers.23.self_attn.o_proj"
+   ],
+   "scale2": 0.0006336030783131719
+  },
+  {
+   "type": "attn_o",
+   "layer": 27,
+   "names": [
+    "model.language_model.layers.27.self_attn.o_proj"
+   ],
+   "scale2": 0.0004970005829818547
+  },
+  {
+   "type": "attn_o",
+   "layer": 31,
+   "names": [
+    "model.language_model.layers.31.self_attn.o_proj"
+   ],
+   "scale2": 0.0009823753498494625
+  },
+  {
+   "type": "attn_o",
+   "layer": 35,
+   "names": [
+    "model.language_model.layers.35.self_attn.o_proj"
+   ],
+   "scale2": 0.00032261438900604844
+  },
+  {
+   "type": "attn_o",
+   "layer": 39,
+   "names": [
+    "model.language_model.layers.39.self_attn.o_proj"
+   ],
+   "scale2": 0.0006248837453313172
+  }
+ ],
+ "merged_from": null
+}

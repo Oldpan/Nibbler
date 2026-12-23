@@ -1,0 +1,16 @@
+[Unit]
+Description=Nibbler 0.4.12+ Swift-Qwen4-35B-A3B NVFP4-Fused Custom-GPTQ Server (DGX Spark)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/qwen4-nibbler
+ExecStart=/path/to/tools/swift/serve_nibbler_swift.sh
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+StandardOutput=append:%h/qwen4-nibbler/logs/serve.log
+StandardError=append:%h/qwen4-nibbler/logs/serve.log
+
+[Install]
+WantedBy=default.target
