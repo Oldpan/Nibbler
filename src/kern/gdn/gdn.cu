@@ -4,8 +4,7 @@
 // row's bits never depend on the window or chunk it runs in (A2).
 #include "src/kern/gdn/gdn.h"
 
-#include <cuda_fp8.h>
-
+#include "src/kern/prod/w17_quant.cuh"
 #include "src/kern/prod/q8g.cuh"
 
 #include <algorithm>
@@ -32,26 +31,6 @@ __device__ __forceinline__ uint32_t bf16x2(float lo, float hi) {
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
     return d;
 }
-__device__ __forceinline__ float gdn_astra8_away(float v) {
-    return __uint_as_float(v == 0.0f ? 0u : (__float_as_uint(v) | 1u));
-}
-
-__device__ __forceinline__ unsigned gdn_e2m1_pair_away(float a, float b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    unsigned x;
-    asm("{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, %2, %1; cvt.u32.u8 %0, p; }"
-        : "=r"(x)
-        : "f"(gdn_astra8_away(a)), "f"(gdn_astra8_away(b)));
-    return x;
-#else
-    auto q1 = [](float v) -> unsigned {
-        const float a = fabsf(v);
-        const unsigned m = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
-        return ((v < 0.0f && m) ? 8u : 0u) | m;
-    };
-    return q1(a) | (q1(b) << 4);
-#endif
-}
 
 __device__ __forceinline__ void store_w17(const Layer& L, size_t rw, int h, int lane, const float (&rv)[4]) {
     const uint32_t b01 = bf16x2(rv[0], rv[1]), b23 = bf16x2(rv[2], rv[3]);
@@ -60,13 +39,10 @@ __device__ __forceinline__ void store_w17(const Layer& L, size_t rw, int h, int 
     float am = fmaxf(fmaxf(fabsf(f00), fabsf(f01)), fmaxf(fabsf(f10), fabsf(f11)));
     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-    const float raw = fminf(fmaxf(__fmul_rn(am, 1.0f / 6.0f), 1e-12f), 448.0f);
-    const __nv_fp8_e4m3 sc(raw);
-    const uint8_t sb = sc.__x;
-    const float sf = static_cast<float>(sc);
-    const float inv = (sf > 0.0f) ? __fdiv_rn(1.0f, sf) : 0.0f;
-    const uint16_t pk = static_cast<uint16_t>(gdn_e2m1_pair_away(__fmul_rn(f00, inv), __fmul_rn(f01, inv)) |
-                                              (gdn_e2m1_pair_away(__fmul_rn(f10, inv), __fmul_rn(f11, inv)) << 8));
+    uint8_t sb;
+    const float inv = kern::w17::inverse_scale(am, sb);
+    const uint16_t pk = static_cast<uint16_t>(kern::w17::e2m1_pair_away(__fmul_rn(f00, inv), __fmul_rn(f01, inv)) |
+                                              (kern::w17::e2m1_pair_away(__fmul_rn(f10, inv), __fmul_rn(f11, inv)) << 8));
     const int k64 = h * 2 + (lane >> 4);
     reinterpret_cast<uint16_t*>(L.w17_q4)[(static_cast<int64_t>(k64) * L.w17_mpad + static_cast<int64_t>(rw)) * 16 +
                                           (lane & 15)] = pk;

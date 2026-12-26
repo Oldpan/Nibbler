@@ -15,6 +15,7 @@
 //        cmpdump <file>|all]
 //        (default all; exit 1 on any mismatch)
 #include "src/kern/qsa/qsa.h"
+#include "src/kern/prod/w17_fp4.h"
 
 #include <cuda_runtime.h>
 
@@ -1103,6 +1104,45 @@ void plant_keys(Gpu& G, int l, int ng, int kind) {
 }
 
 // cap: rows_cap > np; plant: plant_keys' kind (0: none)
+// The reference prompt used FP32 pages for its bounds and wrote FP32 u.
+// Compare every packed byte (padding too), and every selection after reusing Key16.
+void check_w17(Gpu& G, qsa::Layer L, int n, int cap, int tile, bool planted) {
+    const size_t bytes = kern::w17_act_bytes(cap, qsa::kOut);
+    uint8_t *ref, *packed;
+    uint16_t* bf16;
+    int* live;
+    CK(cudaStreamSynchronize(G.s));
+    const auto selections = d2h_rows(L.sel, 0, n, qsa::kBudget);
+    CK(cudaMalloc(&ref, bytes));
+    CK(cudaMalloc(&packed, bytes + 256));
+    CK(cudaMalloc(&bf16, (size_t)cap * qsa::kOut * 2));
+    CK(cudaMalloc(&live, sizeof n));
+    CK(cudaMemcpy(live, &n, sizeof n, cudaMemcpyHostToDevice));
+    CK(cudaMemsetAsync(packed, 0xad, bytes + 256, G.s));
+    CK(kern::prod_round_rows(kern::WFmt::bf16, L.out, L.ld_out, bf16, qsa::kOut, qsa::kOut, cap, live, G.s, false));
+    CK(kern::w17_quant_bf16_to_k64(bf16, qsa::kOut, qsa::kOut, cap, live, ref, G.s, false));
+    L.max_slots = 1;
+    L.out = nullptr;
+    if (planted) L.ikey16 = nullptr;   // plant_keys replaced only the FP32 history
+    L.w17_q4 = packed;
+    L.w17_s4 = packed + kern::w17_act_q_bytes(cap, qsa::kOut);
+    L.w17_mpad = (cap + 127) & ~127;
+    CK(qsa::prompt(L, cap, tile, G.s, false));
+    CK(cudaStreamSynchronize(G.s));
+    const auto actual = d2h_rows(packed, 0, 1, bytes + 256);
+    auto expected = d2h_rows(ref, 0, 1, bytes);
+    expected.resize(bytes + 256, 0xad);
+    size_t bad = 0;
+    for (size_t i = 0; i < actual.size(); ++i) bad += actual[i] != expected[i];
+    check(!bad && selections == d2h_rows(L.sel, 0, n, qsa::kBudget),
+          "W17 prompt %d/%d: %zu differing bytes including padding and canary, selection with Key16=%d",
+          n, cap, bad, L.ikey16 != nullptr);
+    CK(cudaFree(live));
+    CK(cudaFree(bf16));
+    CK(cudaFree(packed));
+    CK(cudaFree(ref));
+}
+
 void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, int cap = 0, int plant = 0) {
     g_pb.init();
     G.reset();
@@ -1128,6 +1168,7 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
         CK(cudaGetLastError());
         const qsa::Layer L = g_pb.layer(G, l);
         CK(qsa::prompt(L, cap > np ? cap : np, tile, G.s));
+        if (l == 0) check_w17(G, L, np, std::max(cap, np), tile, plant != 0);
         CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, g_pb.rwin, qsa::scratch_rwin(kPromptCap)), G.s));
         CK(cudaStreamSynchronize(G.s));
         char nm[96];
@@ -1163,7 +1204,8 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
         long diff_rows = 0;
         Err a16_vs_exact;   // A16 rows: u against the exact form's (the single row's) u
         long a16_rows = 0;
-        const qsa::Layer L1 = G.layer(l, qsa::kBudget);
+        qsa::Layer L1 = G.layer(l, qsa::kBudget);
+        L1.ikey16 = nullptr;   // compare to exact full scores even with a Key16 copy
         for (size_t k = 0; k < rows.size(); ++k) {
             const int p = rows[k].pos;
             std::vector<float> t1 = tail_hist;
@@ -2391,7 +2433,7 @@ int main(int argc, char** argv) {
         g_pool_pages = std::max(g_pool_pages, ctx / qsa::kPageTokens + 2);
         g_ld_scores = std::max(g_ld_scores, (ctx / 4 + 3) & ~3);
     }
-    g_key16 = mode == "tdecode";
+    g_key16 = mode == "tdecode" || mode == "prompt" || mode == "prompt16";
     if (g_key16) g_rows_cap = 128;
     std::printf("KV format: %s\n", g_kv8 ? "kv8 (int8 codes, 2^e per 64 values)" : "BF16");
     const auto fx = load_fixture(FP4_QSA_FIXTURE);

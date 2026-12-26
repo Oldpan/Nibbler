@@ -167,6 +167,10 @@ struct Layer {
     int8_t* q8 = nullptr;
     int ld_q8 = 0;
     float* qs8 = nullptr;
+    // Single-sequence prompt: write the W17 o_proj input instead of out/out16/q8.
+    // [kOut/64][mpad][32] code bytes and [kOut/64][mpad][4] scale bytes.
+    uint8_t *w17_q4 = nullptr, *w17_s4 = nullptr;
+    int w17_mpad = 0;
     // KV format (A19): false = BF16 pages (stage 1), true = int8 pages (kv8, page_bytes(true)); the same for every
     // layer, every kernel and the leaves.
     bool kv8 = false;

@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "src/kern/prod/ptx.cuh"
+#include "src/kern/prod/w17_quant.cuh"
 
 namespace fp4::kern {
 namespace {
@@ -29,26 +30,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& r0, uint32_t& r1, const vo
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r0), "=r"(r1) : "r"(addr));
 }
 
-__device__ __forceinline__ float astra8_away(float v) {
-    return __uint_as_float(v == 0.0f ? 0u : (__float_as_uint(v) | 1u));
-}
-
-__device__ __forceinline__ unsigned e2m1_pair_away(float a, float b) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    unsigned x;
-    asm("{ .reg .b8 p; cvt.rn.satfinite.e2m1x2.f32 p, %2, %1; cvt.u32.u8 %0, p; }"
-        : "=r"(x)
-        : "f"(astra8_away(a)), "f"(astra8_away(b)));
-    return x;
-#else
-    auto q1 = [](float v) -> unsigned {
-        const float a = fabsf(v);
-        const unsigned m = (a >= 0.25f) + (a >= 0.75f) + (a >= 1.25f) + (a >= 1.75f) + (a >= 2.5f) + (a >= 3.5f) + (a >= 5.0f);
-        return ((v < 0.0f && m) ? 8u : 0u) | m;
-    };
-    return q1(a) | (q1(b) << 4);
-#endif
-}
+using w17::e2m1_pair_away;
 
 __device__ __forceinline__ float e2m1_val(unsigned nib) {
     const unsigned m = nib & 7u;
@@ -209,11 +191,8 @@ w17_quant_bf16_to_k64_k(const uint16_t* __restrict__ x_bf16, int ldx, uint8_t* _
         float am = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-        const float raw = fminf(fmaxf(am * (1.0f / 6.0f), 1e-12f), 448.0f);
-        const __nv_fp8_e4m3 sc(raw);
-        const uint8_t sb = sc.__x;
-        const float sf = static_cast<float>(sc);
-        const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+        uint8_t sb;
+        const float inv = w17::inverse_scale(am, sb);
         const uint16_t pk = static_cast<uint16_t>(e2m1_pair_away(f0.x * inv, f0.y * inv) |
                                                   (e2m1_pair_away(f1.x * inv, f1.y * inv) << 8));
         reinterpret_cast<uint16_t*>(x_q4_k)[(static_cast<int64_t>(k64) * M_pad + row) * 16 + (lane & 15)] = pk;

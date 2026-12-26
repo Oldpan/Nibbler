@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "src/kern/prod/q8g.cuh"
+#include "src/kern/prod/w17_quant.cuh"
 
 namespace fp4::qsa {
 namespace {
@@ -287,6 +288,16 @@ __global__ void __launch_bounds__(32 * kPrepWarps) prep_kernel(const Layer L, in
     if (w == 0 && L.hist && r < hist_rows) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) L.hist[(size_t)r * 256 + 32 * i + lane] = 0;
+    }
+    // Match the standalone W17 packer's zero padding even for a 64-row bucket.
+    // No live row is written until attention finishes, so prep can own all padding.
+    if (L.w17_q4) {
+        for (int p = found ? r + gridDim.x : r; p < L.w17_mpad; p += gridDim.x) {
+            if (threadIdx.x < kOut / 32)
+                reinterpret_cast<uint4*>(L.w17_q4)[((size_t)(threadIdx.x >> 1) * L.w17_mpad + p) * 2 + (threadIdx.x & 1)] = {};
+            if (threadIdx.x < kOut / 64)
+                reinterpret_cast<uint32_t*>(L.w17_s4)[(size_t)threadIdx.x * L.w17_mpad + p] = 0;
+        }
     }
     if (!found) return;
     const int pos = row.pos;
@@ -980,6 +991,32 @@ __device__ __forceinline__ void store_u(const Layer& L, int r, int c, float u) {
     else if (L.out16) L.out16[(size_t)r * L.ld_out16 + c] = __bfloat16_as_ushort(__float2bfloat16_rn(u));
     else L.out[(size_t)r * L.ld_out + c] = u;
 }
+// The dense and BF16 selected kernels distribute one scale group across the
+// eight lanes of a head (lane 4*g+t owns g and g+8). Pair adjacent nibbles.
+template <int M>
+__device__ __forceinline__ void store_u_w17(const Layer& L, int r, int h, int d0, int g, const float (&u)[M][2]) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        const float a = __bfloat162float(__float2bfloat16_rn(u[m][0]));
+        const float b = __bfloat162float(__float2bfloat16_rn(u[m][1]));
+        float am = fmaxf(fabsf(a), fabsf(b));
+#pragma unroll
+        for (int step = 4; step <= 16; step *= 2) am = fmaxf(am, __shfl_xor_sync(kFull, am, step));
+        uint8_t sc;
+        const float inv = kern::w17::inverse_scale(am, sc);
+        const unsigned pair = kern::w17::e2m1_pair_away(a * inv, b * inv);
+        const unsigned other = __shfl_xor_sync(kFull, pair, 4);
+        const int d = kDim * h + d0 + 16 * m;
+        const size_t off = (size_t)(d >> 6) * L.w17_mpad + r;
+        if (!(g & 1)) {
+            uint8_t* q = L.w17_q4 + off * 32 + ((d & 63) + g) / 2;
+            q[0] = (pair & 15) | (other << 4);
+            q[4] = (pair >> 4) | (other & 0xf0);
+        }
+        if (!g) L.w17_s4[off * 4 + ((d >> 4) & 3)] = sc;
+    }
+}
+
 // Layer::q8: u of head h at dims d0 + 16 m + g and d0 + 16 m + g + 8 (m = 0..M-1; lane = 4 g + t, d0 a multiple of
 // 32) as W8A8 group codes and scales, the bytes prod8g_quantize makes of store_u's bf16 values (q8g.cuh). Group c is
 // dims d0 + 32 c .. + 31: four values in each of the 8 lanes of one t (lanes t, t + 4, .., t + 28). Every lane of the
@@ -1719,6 +1756,27 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
         const int rs = kBdRows * blockIdx.x + (i >> 6);
         if (n & 0xffffu) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63), n & 0xffffu);
         if (n >> 16) atomicAdd(L.hist + (size_t)rs * 256 + 2 * (i & 63) + 1, n >> 16);
+    }
+}
+
+// Undo put_key16's fragment permutation into bound2's contiguous half rows.
+// The stored B1/B2 are conservative (upward-rounded) in either reduction order.
+// pick still re-scores all uncertain groups against the original f32 keys.
+__global__ void __launch_bounds__(32 * kBdWarps) gather_key16_kernel(const Layer L) {
+    pdl_trigger();
+    const Slot sl = L.slots[0];
+    const int groups = (sl.pos0 + sl.nrows) >> 2;
+    pdl_wait();
+    if (sl.nrows <= 0 || groups <= L.budget) return;
+    const int lane = threadIdx.x & 31;
+    float2* norms = reinterpret_cast<float2*>(L.kg16 + (size_t)kg16_cap(L) * 256);
+    for (int g = blockIdx.x * kBdWarps + (threadIdx.x >> 5); g < groups; g += gridDim.x * kBdWarps) {
+        const uint8_t* blk = k16_block(L, sl.state, 4 * g);
+        const uint2 halves = reinterpret_cast<const uint2*>(blk)[(g & 63) * 32 + lane];
+        uint32_t* dst = reinterpret_cast<uint32_t*>(L.kg16) + (size_t)g * 64 + (lane & 7) * 8 + (lane >> 3);
+        dst[0] = halves.x;
+        dst[4] = halves.y;
+        if (!lane) norms[g] = reinterpret_cast<const float2*>(blk + kK16Norms)[g & 63];
     }
 }
 
@@ -2574,7 +2632,7 @@ __device__ __forceinline__ void store_rows_u(const Layer& L, int r, int j, int l
         const int h = 8 * j + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
-        if (L.q8) {
+        if (L.q8 || L.w17_q4) {
             float u[16][2];
 #pragma unroll
             for (int m = 0; m < 16; ++m) {
@@ -2582,7 +2640,8 @@ __device__ __forceinline__ void store_rows_u(const Layer& L, int r, int j, int l
                 u[m][0] = gate_out(acc[m][hh], l, gate[d]);
                 u[m][1] = gate_out(acc[m][2 + hh], l, gate[d + 8]);
             }
-            store_u_q8<16>(L, r, h, 0, g, u);
+            if (L.w17_q4) store_u_w17<16>(L, r, h, 0, g, u);
+            else store_u_q8<16>(L, r, h, 0, g, u);
             continue;
         }
 #pragma unroll
@@ -2807,7 +2866,7 @@ __device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w,
         const int h = 8 * j + 2 * t + hh;
         const float l = hh ? L1 : L0;
         const float* gate = L.q + (size_t)r * L.ld_q + 512 * h + kDim;
-        if (L.q8) {
+        if (L.q8 || L.w17_q4) {
             float u[4][2];
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -2815,7 +2874,8 @@ __device__ __forceinline__ void store_sel_u(const Layer& L, int r, int j, int w,
                 u[m][0] = gate_out(acc[m][hh], l, gate[d]);
                 u[m][1] = gate_out(acc[m][2 + hh], l, gate[d + 8]);
             }
-            store_u_q8<4>(L, r, h, 64 * w, g, u);
+            if (L.w17_q4) store_u_w17<4>(L, r, h, 64 * w, g, u);
+            else store_u_q8<4>(L, r, h, 64 * w, g, u);
             continue;
         }
 #pragma unroll
@@ -3058,7 +3118,25 @@ __device__ __forceinline__ void store_sel8_u(const Layer& L, int r, int j, int w
             u[2 * jj + 1] = gate_out(acc[jj][2 + hh], l, gv[2 * jj + 1]);
         }
         const size_t c = (size_t)kDim * h + d0;
-        if (L.q8) {   // W8A8 o_proj: codes and scales of store_u's bf16 values (q8g.cuh); a group is lanes g 0-3 or 4-7 of one t
+        if (L.w17_q4) {
+            // KV8 selected attention already owns eight consecutive elements per lane.
+            float am = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                u[i] = __bfloat162float(__float2bfloat16_rn(u[i]));
+                am = fmaxf(am, fabsf(u[i]));
+            }
+            am = fmaxf(am, __shfl_xor_sync(kFull, am, 4));
+            uint8_t sc;
+            const float inv = kern::w17::inverse_scale(am, sc);
+            uint32_t q = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                q |= kern::w17::e2m1_pair_away(u[2 * i] * inv, u[2 * i + 1] * inv) << (8 * i);
+            const size_t off = (c >> 6) * L.w17_mpad + r;
+            reinterpret_cast<uint32_t*>(L.w17_q4)[off * 8 + g] = q;
+            if (!(g & 1)) L.w17_s4[off * 4 + (g >> 1)] = sc;
+        } else if (L.q8) {   // W8A8 o_proj: codes and scales of store_u's bf16 values (q8g.cuh); a group is lanes g 0-3 or 4-7 of one t
             namespace q8g = kern::q8g;
             uint32_t p[4];
 #pragma unroll
@@ -3567,12 +3645,16 @@ cudaError_t forward(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
 
 cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, bool pdl) {
     if (tile_rows <= 0 || rows_cap <= 0 || L.kg16 == nullptr) return cudaErrorInvalidValue;
+    if ((L.w17_s4 || L.w17_q4) && (!L.w17_s4 || !L.w17_q4 || L.max_slots != 1 || L.q8 ||
+                                    L.w17_mpad != ((rows_cap + 127) & ~127))) return cudaErrorInvalidValue;
     cudaError_t e = big_smem();
     if (e == cudaSuccess) e = launch(prep_kernel, dim3(rows_cap), dim3(32 * kPrepWarps), 0, s, pdl, L, tile_rows);
     if (e == cudaSuccess) {   // up to 1,024 CTAs of 32 groups, a grid-stride loop beyond (1M: 8 per CTA)
         const int kc = kg16_cap(L);
-        e = launch(kg16_kernel, dim3(kc < 1024 * kBdBlock ? (kc + kBdBlock - 1) / kBdBlock : 1024), dim3(32 * kBdWarps), 0,
-                   s, pdl, L);
+        const bool reuse = L.ikey16 && L.max_slots == 1;
+        const int per_cta = reuse ? kBdWarps : kBdBlock;
+        e = launch(reuse ? gather_key16_kernel : kg16_kernel,
+                   dim3(kc < 1024 * per_cta ? (kc + per_cta - 1) / per_cta : 1024), dim3(32 * kBdWarps), 0, s, pdl, L);
     }
     for (int t0 = 0; t0 < rows_cap && e == cudaSuccess; t0 += tile_rows) {
         const int nt = rows_cap - t0 < tile_rows ? rows_cap - t0 : tile_rows;

@@ -4091,12 +4091,17 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
             const bool aq8 = !use_o_w17 && qf && qfuse_attn && !o4 && a.o8.w;
-            if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
+            if (use_o_w17) {
+                Lc.out16 = nullptr;
+                Lc.w17_q4 = static_cast<uint8_t*>(cw17);
+                Lc.w17_s4 = Lc.w17_q4 + kern::w17_act_q_bytes(rows, a.o_w17.K);
+                Lc.w17_mpad = (rows + 127) & ~127;
+            } else if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
             FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
-            if (use_o_w17) FP4_TRY(prod_w17o(a.o_w17, false));
+            if (use_o_w17) FP4_TRY(prod_w17o(a.o_w17, true));
             else if (o4) FP4_TRY(prod4o(a.o, cY, kH));
             else if (aq8) {
                 cq8x = false;
