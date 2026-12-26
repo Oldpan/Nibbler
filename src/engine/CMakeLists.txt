@@ -31,3 +31,7 @@ target_compile_options(fp4_engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=fals
 
 add_executable(nibbler-run run.cpp)
 target_link_libraries(nibbler-run PRIVATE fp4_engine fp4_text)
+
+if(NIBBLER_ENABLE_PROBES)
+    target_sources(fp4_engine PRIVATE probe.cpp probe.h)
+endif()

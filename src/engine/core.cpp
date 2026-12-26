@@ -4,6 +4,9 @@
 // prompt chunk graphs (A16), the launch with a spin wait on the mapped done word, the debug graph of ref_match, the
 // per-family profile and the state fingerprints of the identity tests.
 #include "src/engine/core.h"
+#ifdef NIBBLER_ENABLE_PROBES
+#include "src/engine/probe.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -398,6 +401,9 @@ bool test_open_oom(std::string_view at) {
 constexpr double kChunkTimeoutMs = 120000.0;
 
 struct Core::Impl {
+#ifdef NIBBLER_ENABLE_PROBES
+    std::unique_ptr<Probe> probe;
+#endif
     ~Impl();
     CoreOptions opt;
     gpu::DeviceInfo dev;
@@ -1425,6 +1431,12 @@ Result<void> Core::Impl::init() {
     }
 
     step("slots");
+#ifdef NIBBLER_ENABLE_PROBES
+    if (const char* path = std::getenv("NIBBLER_PROBE"); path && *path) {
+        probe = std::make_unique<Probe>();
+        FP4_TRY(probe->open(path, ld_scores));
+    }
+#endif
     // A graph that finds no device memory (issue #4): which one, what the share had free, what to do. The message keeps
     // CUDA's "out of memory", so the server's retry with smaller automatic pools still sees it (memplan.h
     // memory_failure). No start without graphs: the engine has no such mode.
@@ -3588,6 +3600,9 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
             FP4_TRY(prodx(a.v, &a.v8, false, X, v));
             FP4_TRY(prodx(a.ik, nullptr, false, X, ik));
             FP4_CUDA(qsa::forward(a.L, rows, s));
+#ifdef NIBBLER_ENABLE_PROBES
+            if (probe && full && !debug) FP4_TRY(probe->decode(a.L, rows, s));
+#endif
             if (!a.L.out16) FP4_TRY(round_z(u, qsa::kOut, a.o8, a.o));   // out16: the merge wrote Z16
             FP4_TRY(prodx(a.o, &a.o8, true, u, Y));
             count(2, x16 && !(a.o8.w && a8) ? 11 : 10);
@@ -3610,6 +3625,12 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
                 FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
                 count(3, 4);   // start (router + top-k + shared gate+up), routed gate+up, down, shared down
             }
+#ifdef NIBBLER_ENABLE_PROBES
+            if (probe && full && !debug) {
+                const bool grouped = many && !(moe_mid && rows <= kern::kMoeMidRows);
+                FP4_TRY(probe->route(l, rows, grouped ? moe_ps.idx : moe_s.idx, s));
+            }
+#endif
             if (xstat_dev && full && !debug && !many)
                 FP4_TRY(tap({reinterpret_cast<const float*>(moe_s.idx), reinterpret_cast<float*>(xstat_dev) + l * kMaxWindow * 8,
                              rows * 8}));
@@ -4097,7 +4118,13 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 Lc.w17_s4 = Lc.w17_q4 + kern::w17_act_q_bytes(rows, a.o_w17.K);
                 Lc.w17_mpad = (rows + 127) & ~127;
             } else if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
-            FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
+#ifdef NIBBLER_ENABLE_PROBES
+            if (probe && !score && !joint && !nv4 && l0 == 0 && l1 == kLayers) {
+                FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s, true, probe->sample(Lc, rows)));
+                FP4_TRY(probe->prompt(Lc, rows, s));
+            } else
+#endif
+                FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
@@ -4257,7 +4284,13 @@ Result<void> Core::Impl::launch(const gpu::Graph& g, double timeout_ms) {
     done.reset(0);
     std::atomic_thread_fence(std::memory_order_seq_cst);   // the control block is written before the launch
     const auto t0 = Clock::now();
+#ifdef NIBBLER_ENABLE_PROBES
+    if (probe) FP4_TRY(probe->start(stream.get()));
+#endif
     FP4_TRY(g.launch(stream.get()));
+#ifdef NIBBLER_ENABLE_PROBES
+    if (probe) FP4_TRY(probe->stop(stream.get()));
+#endif
     const auto t1 = Clock::now();
     auto waited = done.wait(1, stream.get(), timeout_ms);
     launch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
@@ -4911,6 +4944,12 @@ Result<void> Core::Impl::job_run(int parts, int* read, bool* finished) {
             if (job.part != 0) return fail("a prompt chunk is half read");
             if (job.w4 && job.b >= chunk4_graphs) return fail("an NVFP4 prompt chunk of {} rows (prompt_k8_min {})", job.c, k8_min);
             FP4_TRY(launch(job.w4 ? g_chunk4[job.b] : g_chunk[job.b], kChunkTimeoutMs));
+#ifdef NIBBLER_ENABLE_PROBES
+            if (probe && !job.w4) {
+                const SlotState& state = slot[job.slot];
+                FP4_TRY(probe->chunk(state.pos + job.c, job.c, kv_pool, kv8, state.pages));
+            }
+#endif
             job_end_chunk();
         } else {
             for (int done_parts = 0; done_parts < parts && job.part < np; ++done_parts) {
@@ -4998,6 +5037,9 @@ Result<void> Core::Impl::do_prompt_joint(std::span<const JointSeq> seqs) {
     while (kChunkBuckets[b] < total) ++b;
     FP4_TRY(launch(g_joint[b], kChunkTimeoutMs));
     last_bucket = kChunkBuckets[b];
+#ifdef NIBBLER_ENABLE_PROBES
+    if (probe) probe->joint(ns, total);
+#endif
     RingControl& rc = *rctl;
     if (drafter) {
         rc.n = total;
@@ -6026,6 +6068,12 @@ bool Core::resume(int slot, int entry, std::span<const int32_t> history, std::sp
 
 bool Core::window(std::span<const WindowIn> in, Mode mode, std::span<WindowOut> out, std::string* error) {
     if (auto r = impl_->run_window(in, mode, out, nullptr); !r) return fail_out(r.error(), error);
+#ifdef NIBBLER_ENABLE_PROBES
+    if (impl_->probe && mode == Mode::decode) {
+        const int pos = impl_->ctl->qslot[0].pos0;
+        if (auto r = impl_->probe->round(impl_->last_bucket, pos, in, out); !r) return fail_out(r.error(), error);
+    }
+#endif
     return true;
 }
 

@@ -3643,7 +3643,11 @@ cudaError_t forward(const Layer& L, int rows_cap, cudaStream_t s, bool pdl) {
     return e;
 }
 
+#ifdef NIBBLER_ENABLE_PROBES
+cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, bool pdl, BoundSample sample) {
+#else
 cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, bool pdl) {
+#endif
     if (tile_rows <= 0 || rows_cap <= 0 || L.kg16 == nullptr) return cudaErrorInvalidValue;
     if ((L.w17_s4 || L.w17_q4) && (!L.w17_s4 || !L.w17_q4 || L.max_slots != 1 || L.q8 ||
                                     L.w17_mpad != ((rows_cap + 127) & ~127))) return cudaErrorInvalidValue;
@@ -3663,6 +3667,17 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
         const int nrb = (nt + kBdRows - 1) / kBdRows, ns0 = kBdCtas / nrb, ns1 = L.ld_scores / 65534 + 1;
         const int ns = ns0 > ns1 ? ns0 : ns1;
         e = launch(bound2_kernel, dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
+#ifdef NIBBLER_ENABLE_PROBES
+        if (sample.rows && e == cudaSuccess && t0 + nt == rows_cap) {
+            if (sample.rows < 0 || sample.rows > nt || !sample.codes || !sample.norms) return cudaErrorInvalidValue;
+            const size_t first = nt - sample.rows, pitch = sizeof(float) * L.ld_scores;
+            e = cudaMemcpy2DAsync(sample.codes, pitch / 2, L.scores + first * L.ld_scores, pitch, pitch / 2,
+                                  sample.rows, cudaMemcpyDeviceToDevice, s);
+            if (e == cudaSuccess)
+                e = cudaMemcpy2DAsync(sample.norms, 16, L.hist + first * 256 + kNormWord, 1024, 16,
+                                      sample.rows, cudaMemcpyDeviceToDevice, s);
+        }
+#endif
         if (e == cudaSuccess) e = launch_pick(L, nt, t0, true, s, pdl);
     }
     if (e == cudaSuccess)

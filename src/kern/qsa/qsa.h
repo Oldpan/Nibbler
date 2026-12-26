@@ -250,7 +250,17 @@ cudaError_t select(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true
 cudaError_t attend(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t merge(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t forward(const Layer& L, int rows_cap, cudaStream_t s, bool pdl = true);
+#ifdef NIBBLER_ENABLE_PROBES
+// Optional device destinations for the last rows of the final score tile, before pick reuses the scratch.
+struct BoundSample {
+    int rows = 0;
+    uint16_t* codes = nullptr;   // [rows][ld_scores]
+    uint32_t* norms = nullptr;   // [rows][4]
+};
+cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, bool pdl = true, BoundSample sample = {});
+#else
 cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, bool pdl = true);
+#endif
 cudaError_t commit(const Commit& C, cudaStream_t s, bool pdl = true);
 // prompt()'s last launch alone: the attention of the chunk's selecting rows (reads qn, sel, the pool; writes their u).
 // For timing that kernel (kern_qsa_tests tsel) after a prompt() of the same chunk.

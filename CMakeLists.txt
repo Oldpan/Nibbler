@@ -77,6 +77,12 @@ include_directories(${CMAKE_SOURCE_DIR})
 # ("third_party/stb/stb_image.h").
 find_package(CUDAToolkit REQUIRED)
 
+# Diagnostic builds only. The normal build contains no probe hooks or extra graph nodes.
+option(NIBBLER_ENABLE_PROBES "Compile opt-in decode and QSA probes" OFF)
+if(NIBBLER_ENABLE_PROBES)
+    add_compile_definitions(NIBBLER_ENABLE_PROBES)
+endif()
+
 include(components.cmake)
 set(FP4_COMPONENTS "all" CACHE STRING "component folders joined with +, or all")
 if(FP4_COMPONENTS STREQUAL "all")
