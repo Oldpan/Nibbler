@@ -372,7 +372,7 @@ bool valid(const ProdMatrix& m) {
 
 // ---------------------------------------------------------------------------------------------- many rows (tiles)
 
-template <int FMT>
+template <int FMT, class Y = float>
 struct DenseTile {
     const uint8_t* w;
     const uint8_t* s;
@@ -380,7 +380,7 @@ struct DenseTile {
     int M, K;
     const uint16_t* x;
     int ldx;
-    float* y;
+    Y* y;
     int ldy;
     const int* n_live;
     int n;                // ncap until jobs()
@@ -409,10 +409,15 @@ struct DenseTile {
     __device__ void store(const tilecore::Job&, int m16, int col, int r, float a, float b) const {
         if (col >= n) return;
         if constexpr (FMT == kNVFP4) a *= scale2, b *= scale2;
-        float* yc = y + static_cast<size_t>(col) * ldy;
+        Y* yc = y + static_cast<size_t>(col) * ldy;
         const int row = m16 * 16 + r;
-        if (row < M) yc[row] = a;
-        if (row + 8 < M) yc[row + 8] = b;
+        if constexpr (sizeof(Y) == 2) {
+            if (row < M) yc[row] = __bfloat16_as_ushort(__float2bfloat16_rn(a));
+            if (row + 8 < M) yc[row + 8] = __bfloat16_as_ushort(__float2bfloat16_rn(b));
+        } else {
+            if (row < M) yc[row] = a;
+            if (row + 8 < M) yc[row + 8] = b;
+        }
     }
 };
 
@@ -452,14 +457,14 @@ cudaError_t gated_tiles_c(const ProdMatrix& m, const uint16_t* x, int ldx, float
     return gated_tiles<FMT, C, 2, 4, 2, 4, 4>(m, x, ldx, y, ldy, ncap, n_live, st, pdl, gate);
 }
 
-template <int FMT, int C, int WM, int WN, int ST>
-cudaError_t dense_tiles(const ProdMatrix& m, const uint16_t* x, int ldx, float* y, int ldy, int ncap, const int* n_live,
+template <int FMT, int C, int WM, int WN, int ST, class Y>
+cudaError_t dense_tiles(const ProdMatrix& m, const uint16_t* x, int ldx, Y* y, int ldy, int ncap, const int* n_live,
                         cudaStream_t st, bool pdl) {
     using G = tilecore::Cfg<FMT, C, WM, WN, 2, 4, ST>;
     const int mt = (m.M + G::BM - 1) / G::BM, ntn = (ncap + G::BN - 1) / G::BN;
     const double panel = static_cast<double>(G::BM) * m.K * (FMT == kBF16 ? 2.0 : 0.5625);
     const int gm = std::max(1, std::min(mt, static_cast<int>(6.0e6 / panel)));
-    DenseTile<FMT> p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, x, ldx, y,
+    DenseTile<FMT, Y> p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K, x, ldx, y,
                      ldy, n_live, ncap, G::M16, G::BN, mt, gm};
     return tilecore::launch<G>(p, m.K, std::min(mt * ntn, kSMs), st, pdl);
 }
@@ -631,6 +636,13 @@ cudaError_t prod_round_rows(WFmt fmt, const float* x, int ldx, uint16_t* x16, in
     const int grid = static_cast<int>(std::min<long long>((work + 255) / 256, 48 * 16));
     if (fmt == WFmt::bf16) return launch(round_kernel<kBF16>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
     return launch(round_kernel<kNVFP4>, grid, 256, 0, stream, pdl, x, ldx, x16, ldx16, cols, ncap, n_live);
+}
+
+cudaError_t prod_rows_bf16(const ProdMatrix& m, const uint16_t* x, int ldx, uint16_t* y, int ldy, int ncap,
+                           const int* n_live, cudaStream_t stream, bool pdl) {
+    if (!valid(m) || m.fmt != WFmt::bf16 || m.chains != 8 || !x || !y || ncap <= kMaxRows ||
+        ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
+    return dense_tiles<kBF16, 8, 2, 4, 4>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl);
 }
 
 cudaError_t prod_rows_tiles(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,

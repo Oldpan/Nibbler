@@ -172,6 +172,8 @@ struct MoePromptScratch {
     // edges. The shared down, which adds both, waits for the join. Same kernels on the same rows: the same bits.
     cudaStream_t side = nullptr;
     cudaEvent_t fork = nullptr, join = nullptr;
+    // Optional destination in place of out (same ldo), rounded once AFTER the rank-ordered f32 combine.
+    uint16_t* out_bf16 = nullptr;
 };
 // yfmt kMoeYf16: y sized as f16 (115.6 KiB per row), for layers that all store y as f16 (moe_prompt refuses a
 // kMoeYf32 layer on such a scratch).

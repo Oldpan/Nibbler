@@ -808,6 +808,7 @@ struct SharedDnT : DenseJobs {
     int yf;
     float* out;
     int ldo;
+    uint16_t* out_bf16;
     const uint8_t* s = nullptr;   // NVFP4
     float scale2 = 1.f;
     __device__ bool m16_valid(const Job&, int m16) const { return m16 < 128; }
@@ -818,8 +819,11 @@ struct SharedDnT : DenseJobs {
         const int row = 16 * m16 + r;
         if constexpr (FMT == kNVFP4) a = scale2 * a, b = scale2 * b;
         else if (scale) a *= scale[row], b *= scale[row + 8];
-        out[static_cast<size_t>(c) * ldo + row] = combine_out(lg, wts, y, yf, c, row, a);
-        out[static_cast<size_t>(c) * ldo + row + 8] = combine_out(lg, wts, y, yf, c, row + 8, b);
+        const size_t off = static_cast<size_t>(c) * ldo + row;
+        const float lo = combine_out(lg, wts, y, yf, c, row, a);
+        const float hi = combine_out(lg, wts, y, yf, c, row + 8, b);
+        if (out_bf16) out_bf16[off] = to_bf16(lo), out_bf16[off + 8] = to_bf16(hi);
+        else out[off] = lo, out[off + 8] = hi;
     }
 };
 
@@ -1451,6 +1455,7 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
             const int grid = dense(p, 128);
             p.w = FMT == kInt8 ? L.sh_dn8.w : k8x ? u8(dn16) : u8(L.sh_down), p.scale = k8 ? L.sh_dn8.scale : nullptr;
             p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
+            p.out_bf16 = s.out_bf16;
             if constexpr (FMT == kNVFP4) p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2;
             return tilecore::launch<TileCfg<FMT, FMT == kNVFP4 ? 2 : 4>>(p, kMoeInner, grid, st, pdl);
         };

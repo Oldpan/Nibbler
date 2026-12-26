@@ -92,6 +92,8 @@ struct Mix {
     // H' rounded once (RN) to BF16 when stored; the rest in f32 as without it. Changes the numbers (as hc's
     // prompt_r16 does); nullptr: R in f32, the same kernel and bits as before.
     uint16_t* R16 = nullptr;
+    // Optional with R16: already BF16-rounded y [rows][2048], instead of the f32 rows.
+    const uint16_t* y16 = nullptr;
 };
 size_t workspace_bytes();
 cudaError_t setup();         // once, before capture: checks that the 128 CTAs of a 32-row mix are resident together

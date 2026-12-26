@@ -876,6 +876,14 @@ void prompt_k4(const kt::Ckpt& ck, int layer, int N, bool check, bool timing) {
             CK(moe_prompt(L4x1, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
             CK(cudaDeviceSynchronize());
             const std::vector<float> o4x1b = kt::dev_download(outa, no);
+            auto compact = ps;
+            compact.out_bf16 = reinterpret_cast<uint16_t*>(outa);
+            CK(moe_prompt(L4x1, x, 2048, nullptr, 2048, N, nullptr, compact, nullptr, false));
+            const auto rounded = kt::dev_download(compact.out_bf16, no);
+            size_t ydiff = 0;
+            for (size_t i = 0; i < no; ++i) ydiff += rounded[i] != kt::f_to_bf16(o4x1[i]);
+            std::printf("CHECK layer %d k4x1 combined BF16 y vs f32 y: %zu values differ\n", layer, ydiff);
+            if (ydiff) g_fail = 1;
             double d1 = 0, r2 = 0;
             int bad = 0;
             size_t diff = 0;
@@ -1131,7 +1139,8 @@ void sc5_prompt(const kt::Ckpt& ck, int layer, int N, bool timing) {
     struct F {
         const char* name;
         int a8, yf, a4;
-    } forms[] = {{"A16", 0, kMoeYf32, 0}, {"A16 y16", 0, kMoeYf16, 0}, {"H4", 2, kMoeYf16, 0}, {"k4x2", 0, kMoeYf16, 1}};
+    } forms[] = {{"A16", 0, kMoeYf32, 0}, {"A16 y16", 0, kMoeYf16, 0}, {"H4", 2, kMoeYf16, 0}, {"k4x2", 0, kMoeYf16, 1},
+                 {"k4x1", 0, kMoeYf16, 2}};
     for (const F& f : forms) {
         MoeLayer a = Lk3, b = Lc;
         a.a8 = b.a8 = f.a8, a.yfmt = b.yfmt = f.yf, a.a4 = b.a4 = f.a4;

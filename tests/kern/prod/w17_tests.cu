@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +62,19 @@ static void test_w17_shape(int rows, int M, int K, int row_off, int sub_M) {
     CK(cudaMemcpy(h_ref.data(), d_y_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(h_w17.data(), d_y_w17, h_w17.size() * 4, cudaMemcpyDeviceToHost));
 
+    if (M == 2048 && K == 4096) {
+        uint16_t* compact;
+        CK(cudaMalloc(&compact, h_ref.size() * 2));
+        CK(fp4::kern::prod_rows_bf16(pm, d_x, K, compact, M, rows, nullptr, nullptr, false));
+        std::vector<uint16_t> y16(h_ref.size());
+        CK(cudaMemcpy(y16.data(), compact, y16.size() * 2, cudaMemcpyDeviceToHost));
+        size_t bad = 0;
+        for (size_t i = 0; i < y16.size(); ++i)
+            bad += y16[i] != __bfloat16_as_ushort(__float2bfloat16_rn(h_ref[i]));
+        std::printf("CHECK retained BF16 o_proj vs f32 y: %zu values differ\n", bad);
+        if (bad) std::exit(1);
+        CK(cudaFree(compact));
+    }
     std::vector<float> h_ref_sub((size_t)rows * eff_M);
     for (int r = 0; r < rows; ++r)
         for (int c = 0; c < eff_M; ++c)
@@ -100,6 +114,23 @@ static void test_w17_shape(int rows, int M, int K, int row_off, int sub_M) {
         for (size_t i = 0; i < h_bf16.size(); ++i) {
             const uint16_t exp_b = __bfloat16_as_ushort(__float2bfloat16_rn(h_w17[i]));
             if (h_bf16[i] != exp_b) ++bf_diff;
+        }
+        if (M == 2048 && K == 4096) {
+            // Word 512 is the exit counter, the gap belongs to other slots in joint graphs.
+            std::vector<unsigned> gate(513, 0);
+            std::fill_n(gate.begin(), 32, (unsigned)rows);
+            unsigned* wg;
+            CK(cudaMalloc(&wg, gate.size() * 4));
+            CK(cudaMemcpy(wg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
+            fp4::kern::RowGate rg{wg, 32, wg + 512};
+            CK(cudaMemset(d_y_bf16, 0xff, h_bf16.size() * 2));
+            CK(fp4::kern::w17_gemm_bf16(wm, d_act, d_y_bf16, eff_M, rows, nullptr, nullptr, false, &rg));
+            std::vector<uint16_t> gated(h_bf16.size());
+            CK(cudaMemcpy(gated.data(), d_y_bf16, gated.size() * 2, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(gate.data(), wg, gate.size() * 4, cudaMemcpyDeviceToHost));
+            if (gated != h_bf16 || gate != std::vector<unsigned>(gate.size(), 0)) std::exit(1);
+            std::puts("CHECK gated BF16 W17 identical, gate cleared");
+            CK(cudaFree(wg));
         }
         CK(cudaEventRecord(e0));
         for (int it = 0; it < iters; ++it)

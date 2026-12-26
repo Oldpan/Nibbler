@@ -454,6 +454,7 @@ struct Core::Impl {
     bool a16 = false, a16_asked = false;
     // Opt-in Phase 2 slightly-lossy prefill switches (ALL default OFF)
     bool fp4_dense = false, fp4_moe = false, gdn_ba_fp8 = false, fp4_bf16 = false;
+    bool fp4_cy_bf16 = false;   // exact storage optimization when the consumer rounds y to BF16
     int w17_count = 0;
     int pk8_count = 0;                        // matrices with both forms
     double pk8_bytes = 0;                     // their K8 bytes (per prompt pass)
@@ -1614,8 +1615,7 @@ Result<void> Core::Impl::init() {
                                           pk8_count, pk8_bytes / 1e6, score_k8 ? "K8 (NIBBLER_SCORE_FORM=prompt)" : "NVFP4")
                             : std::string("prompt_k8: off (prompt chunks NVFP4 like the windows, A1 exact)\n");
     if (prompt_r16)
-        report += std::format("prompt_r16: the K8 prompt chunks keep the streams in BF16 ({}; y rounded to BF16 where "
-                              "read), the NVFP4 chunks and windows f32\n",
+        report += std::format("prompt_r16: the K8 prompt chunks keep the streams in BF16 ({}; y rounded to BF16), the NVFP4 chunks and windows f32\n",
                               cr16_only ? "streams buffer at BF16 size" : "in the f32 streams buffer");
     if (sc5_layers) {
         const double ex_bytes = static_cast<double>(sc5_layers) * kern::kMoeExperts *
@@ -1666,7 +1666,8 @@ Result<void> Core::Impl::init() {
                             : std::string("prompt_k4x2: off, it runs in the K8 prompt chunks only and prompt_k8 is off\n");
     if (chunk_cap)
         report += std::format("phase2 prefill (effective): fp4_dense={} ({} W17 matrices), fp4_moe(k4x1)={}, "
-                              "gdn_ba_fp8={}, fp4_bf16={}\n", fp4_dense, w17_count, fp4_moe, gdn_ba_fp8, fp4_bf16);
+                              "gdn_ba_fp8={}, fp4_bf16={}, fp4_cy_bf16={}\n",
+                              fp4_dense, w17_count, fp4_moe, gdn_ba_fp8, fp4_bf16, fp4_cy_bf16);
     // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32; no switches since 2026-12-23): what this start runs.
     // The TMA tiles are off when the driver gives no tensor-map encoder (k8tma.cu), prompt_qfuse without dense_a8.
     {
@@ -3391,6 +3392,8 @@ Result<void> Core::Impl::convert_stage2() {
     fp4_moe &= prompt_k8;
     gdn_ba_fp8 &= prompt_k8 && !gdn.empty() && gdn.front().ba_fp8.w_fp8;
     fp4_bf16 &= fp4_dense && gdn_ba_fp8 && gdn.front().in_w17.w;
+    const char* cy = std::getenv("NIBBLER_PROMPT_FP4_CY_BF16");
+    fp4_cy_bf16 = prompt_r16 && (fp4_dense || fp4_moe) && !(cy && std::string_view(cy) == "0");
     score_k8 = score_k8 && prompt_k8;
     if (!prompt_k8) k8_min = 0;
     prompt_r16 = prompt_r16 && prompt_k8;
@@ -3398,7 +3401,7 @@ Result<void> Core::Impl::convert_stage2() {
         return fail("prompt_r16: prompt_k8 went off after the buffers were sized for BF16 streams; start without "
                     "prompt_r16");
     if (prompt_r16)
-        std::fprintf(stderr, "prompt_r16: K8 prompt chunks keep the streams in BF16 (y rounded to BF16 where read)\n");
+        std::fprintf(stderr, "prompt_r16: K8 prompt chunks keep the streams in BF16 (y rounded to BF16)\n");
     else if (r16_asked)
         std::fprintf(stderr, "prompt_r16: off (it needs prompt_k8, which is off)\n");
     hc2 = prompt_r16 ? hc2 : 0;
@@ -3768,13 +3771,18 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     const bool pk8 = prompt_k8 && !nv4 && (!score || score_k8);
     // prompt_r16 (README "BF16 streams in K8 prompt chunks"): the K8 chunks keep the streams in BF16 (cR16). Every
     // reader and writer of the streams in this graph takes the same form: the hc reads (hc.h Read::R16) and layer 0's
-    // PLE mix (ple.h Mix::R16); cY stays f32 and those same three readers round it to BF16. Nothing of R or y crosses
+    // PLE mix (ple.h Mix::R16). With y16 the producer rounds once at store. Nothing of R or y crosses
     // a chunk's border (the next chunk starts from the embedding), only the part graphs of one chunk carry them.
     const bool r16 = prompt_r16 && pk8;
     if (!r16 && cr16_only) return fail("record_chunk: f32 streams in a BF16-sized buffer (prompt_r16)");
     if (joint && (pk8 || score || l0 != 0 || l1 != kLayers)) return fail("record_chunk: a joint chunk is a whole NVFP4 chunk");
     // the slot tables the kernels scan: a joint chunk's sequences (README "Joint prompt chunks"), else the one
     const int ms = joint ? joint_slots : 1;
+    // Reuse the f32 allocation. The previous layer's MoE is the producer across part boundaries.
+    uint16_t* const cy16 = r16 && fp4_cy_bf16 ? reinterpret_cast<uint16_t*>(cY) : nullptr;
+    uint16_t* fold_y16 = cy16;
+    auto prompt_moe = moe_ps;
+    prompt_moe.out_bf16 = cy16;
     cudaStream_t s = stream.get();
     const int* nlive = &cctl_gpu->nrows;
     static_assert(sizeof(ChunkControl) % 4 == 0);
@@ -3803,6 +3811,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         hc::Read rd{};
         rd.m = m, rd.src = src, rd.R = r16 ? nullptr : cR, rd.y = cY, rd.w_in = cWv, rd.emb = embed;
         rd.R16 = r16 ? cR16 : nullptr;
+        if (src == hc::Source::kFold && fold_y16) rd.y = nullptr, rd.y16 = fold_y16;
         rd.hc2 = r16 ? hc2 : 0;   // prompt_hc2: the faster chunk kernels (hc.h Read::hc2)
         rd.emb_x = emb_x;   // image rows: ids >= kVocab (job_fill_chunk)
         rd.ids = cctl_gpu->ids, rd.ids_stride = 1;
@@ -3896,13 +3905,15 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         }
         return gpu::check(kern::w17_gemm_f32(m, cw17, y + y_off, ldy, rows, nlive, s, true), "w17_gemm_f32");
     };
-    auto prod_w17o = [&](const kern::W17Matrix& m, float* y, int ldy) -> Result<void> {
-        if (m.M > ldy) return fail("w17_gemm_f32 (out): M {} exceeds ldy {}", m.M, ldy);
-        cw17x = false;
-        cq8x = false;
-        FP4_TRY(gpu::check(kern::w17_quant_bf16_to_k64(cx16, m.K, m.K, rows, nlive, cw17, s, true),
-                           "w17_quant_bf16_to_k64 (out)"));
-        return gpu::check(kern::w17_gemm_f32(m, cw17, y, ldy, rows, nlive, s, true), "w17_gemm_f32 (out)");
+    auto prod_w17o = [&](const kern::W17Matrix& m, bool packed, const kern::RowGate* gate = nullptr) -> Result<void> {
+        if (m.M > kH) return fail("W17 output M {} exceeds ldy {}", m.M, kH);
+        cw17x = cq8x = false;
+        if (!packed)
+            FP4_CUDA(kern::w17_quant_bf16_to_k64(cx16, m.K, m.K, rows, nlive, cw17, s, true));
+        fold_y16 = cy16;
+        if (cy16) FP4_CUDA(kern::w17_gemm_bf16(m, cw17, cy16, kH, rows, nlive, s, true, gate));
+        else FP4_CUDA(kern::w17_gemm_f32(m, cw17, cY, kH, rows, nlive, s, true, gate));
+        return {};
     };
     auto prod_ba_fp8 = [&](const kern::W17BaFp8Matrix& bm, float* y, int ldy) -> Result<void> {
         cw17x = false;
@@ -3942,6 +3953,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
         FP4_TRY(hacc(l, 0, kH));
+        fold_y16 = nullptr;   // a projection opts in only when its epilogue stores BF16
         if (tap) {
             FP4_CUDA(tap_rows(cX, reinterpret_cast<uint16_t*>(taps_ring) + tap_k * kH, kTapLd, nlive, rows,
                               &cctl_gpu->tap_off, kRingTapRows, s));
@@ -4018,14 +4030,8 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // the scan's words: one per (slot, value head); a joint chunk's finished slots hold kRowsDone, so the
             // smallest word is how far every slot whose rows a tile holds has come
             const kern::RowGate rg{gw, gdn::kHeads * ms, gw + kGateExit};
-            if (w17_qfuse) {
-                cw17x = false;
-                cq8x = false;
-                FP4_TRY(gpu::check(kern::w17_gemm_f32(g.out_w17, cw17, cY, kH, rows, nlive, s, true,
-                                                      gated ? &rg : nullptr),
-                                   "w17_gemm_f32 (out, fused)"));
-            } else if (use_out_w17) {
-                FP4_TRY(prod_w17o(g.out_w17, cY, kH));
+            if (use_out_w17) {
+                FP4_TRY(prod_w17o(g.out_w17, w17_qfuse, gated ? &rg : nullptr));
             } else if (o4 && !gated) {
                 FP4_TRY(prod4o(g.out, cY, kH));
             } else if (gq8) {   // behind the scan's own row gate when gated: its rows are the codes
@@ -4090,7 +4096,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
-            if (use_o_w17) FP4_TRY(prod_w17o(a.o_w17, cY, kH));
+            if (use_o_w17) FP4_TRY(prod_w17o(a.o_w17, false));
             else if (o4) FP4_TRY(prod4o(a.o, cY, kH));
             else if (aq8) {
                 cq8x = false;
@@ -4103,6 +4109,9 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 FP4_TRY(gpu::check(kern::prod8_rows(a.o8, cx16, a.o8.K, cY, kH, rows, nlive, s, true, nullptr,
                                                     kern::Prod8RowsLaunch{opt.k8_loop_rows}),
                                    "prod8_rows (o_proj)"));
+            } else if (cy16 && a.o.fmt == kern::WFmt::bf16 && a.o.chains == 8) {
+                FP4_CUDA(kern::prod_rows_bf16(a.o, cx16, a.o.K, cy16, kH, rows, nlive, s, true));
+                fold_y16 = cy16;
             } else FP4_TRY(prod16(a.o, cY, kH));
             FP4_TRY(hacc(l, 1, qsa::kOut));
         }
@@ -4112,13 +4121,14 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             kern::MoeLayer M = moe[l];
             M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
             M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
+            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, prompt_moe, s));
             FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
         } else {
             kern::MoeLayer M = moe[l];
             M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
+            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, prompt_moe, s));
         }
+        fold_y16 = cy16;
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
         if (l == 0) {
             // the join: the key product is the first reader of cple_e; launched without PDL there, so both of its
@@ -4130,6 +4140,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             ple::Mix m = ple_mix;
             m.rows = cctl_gpu->prow, m.nrows = nlive;
             m.R = r16 ? nullptr : cR, m.y = cY, m.w_in = cWv, m.K = cple_K, m.V = cple_V;
+            if (cy16) m.y16 = cy16, m.y = nullptr;
             m.R16 = r16 ? cR16 : nullptr;   // prompt_r16: the hc reads' BF16 streams
             // a chunk is one sequence, consecutive positions: the prompt ring; a joint chunk's sequences go through
             // their slots' rings (sub-chunks of ring_rows - 9 rows, the same bits)
@@ -5966,8 +5977,8 @@ std::string Core::cache_fingerprint() const {
                                 m.prompt_r16 ? 1 : 0, m.hc2, m.gdnc ? 1 : 0, m.a16 ? 1 : 0, m.k4x2 && !m.fp4_moe ? 1 : 0, m.qfuse ? 1 : 0,
                                 m.opt.prompt_chunk, m.gdn16);
     s += m.w4 ? std::format("{} skip {}", m.w4_hash_got, m.w4_skip_list) : std::string("off");
-    s += std::format("; swift-hybrid-v1 fp4_dense {} fp4_moe {} gdn_ba_fp8 {} fp4_bf16 {}",
-                     m.fp4_dense, m.fp4_moe, m.gdn_ba_fp8, m.fp4_bf16);
+    s += std::format("; swift-hybrid-v1 fp4_dense {} fp4_moe {} gdn_ba_fp8 {} fp4_bf16 {} fp4_cy_bf16 {}",
+                     m.fp4_dense, m.fp4_moe, m.gdn_ba_fp8, m.fp4_bf16, m.fp4_cy_bf16);
     s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
                      m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
                      m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);

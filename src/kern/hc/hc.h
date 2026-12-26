@@ -97,6 +97,8 @@ struct Read {
     // path's bits; mixed and w differ from it in the last bits (other summation orders, the gates). Level 2 (prep2
     // without the tensor copies, level 3's bits) was removed 2026-12-22: read_chunk refuses any value but 0, 1, 3.
     int32_t hc2 = 0;
+    // Optional with R16: already BF16-rounded y [rows][2048], instead of the f32 rows.
+    const uint16_t* y16 = nullptr;
 };
 inline constexpr int kHc2Level = 3;   // Read::hc2 of the engine's prompt_hc2 option
 

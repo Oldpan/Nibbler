@@ -60,6 +60,10 @@ cudaError_t prod(const ProdMatrix& m, XFmt xf, const void* x, int ldx, float* y,
 cudaError_t prod_rows(const ProdMatrix& m, XFmt xf, const void* x, int ldx, float* y, int ldy, int ncap,
                       const int* n_live, cudaStream_t stream, bool pdl = true, uint16_t* x16_scratch = nullptr);
 
+// The 8-chain BF16 prompt tiles (ncap > 32, retained QSA output projections), with a final BF16 RN store.
+cudaError_t prod_rows_bf16(const ProdMatrix& m, const uint16_t* x, int ldx, uint16_t* y, int ldy, int ncap,
+                           const int* n_live, cudaStream_t stream, bool pdl);
+
 // Rounds f32 activation rows once, RN, to the 16-bit form the product of a `fmt` matrix reads: bf16 (WFmt::bf16)
 // or f16 (WFmt::nvfp4). x16[i][0..cols-1] for i < n (n as in prod_rows). cols % 8 == 0, ldx % 4 == 0,
 // ldx16 % 8 == 0. The same values as the rounding inside prod(), so either form gives the same bits.

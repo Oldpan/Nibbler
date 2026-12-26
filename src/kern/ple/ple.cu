@@ -206,9 +206,15 @@ __global__ void __launch_bounds__(kMixThreads, 2) mix_kernel(const Mix a, const 
         } else {
             load8(a.R + (size_t)j * kWidth + c0, H);
         }
-        if (a.y) {
+        if (a.y || (R16 && a.y16)) {
             float y[8];
-            load8(a.y + (size_t)j * kHidden + d0, y);
+            const size_t off = (size_t)j * kHidden + d0;
+            if (R16 && a.y16) {
+                const uint4 u = load16(a.y16 + off);
+                const uint32_t b[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) y[2 * i] = bf_lo(b[i]), y[2 * i + 1] = bf_hi(b[i]);
+            } else load8(a.y + off, y);
             const float w = a.w_in[j * 4 + s];
             if constexpr (R16) {
 #pragma unroll
@@ -344,6 +350,7 @@ cudaError_t setup() {
 
 cudaError_t mix_rows(const Mix& a, int ncap, cudaStream_t stream, bool pdl) {
     if (ncap < 1) return cudaErrorInvalidValue;
+    if (a.y16 && !a.R16) return cudaErrorInvalidValue;
     Mix m = a;
     auto mk = a.R16 ? mix_kernel<true> : mix_kernel<false>;
     if (ncap <= kMaxWindow) {

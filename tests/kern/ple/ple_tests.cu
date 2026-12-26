@@ -315,6 +315,32 @@ int main(int argc, char** argv) {
         ck.check(bad == 0, "prompt chunks of 33 rows (ring rows 41, 19; and 33 live of 40 with 14) equal token by token, "
                  "bit for bit (%d of 99 rows differ)", bad);
     }
+    // Reuse the 33 live rows, K and V above. Compare the same BF16 fold with a wrapped ring.
+    {
+        const size_t nr = (size_t)33 * ple::kWidth;
+        uint16_t *r16, *y16;
+        CK(cudaMalloc(&r16, nr * 2));
+        CK(cudaMalloc(&y16, (size_t)33 * ple::kHidden * 2));
+        auto fold = [&](bool compact) {
+            nan_ring(d);
+            CK(kern::prod_round_rows(kern::WFmt::bf16, d.R, ple::kWidth, r16, ple::kWidth, ple::kWidth, 33, nullptr, s, false));
+            CK(kern::prod_round_rows(kern::WFmt::bf16, d.y, ple::kHidden, y16, ple::kHidden, ple::kHidden, 33, nullptr, s, false));
+            ple::Mix m{d.w, d.rows, d.nrows, nullptr, compact ? nullptr : d.y, d.w_in, d.K, d.V, d.ring, 14, d.work};
+            m.R16 = r16;
+            m.y16 = compact ? y16 : nullptr;
+            CK(ple::mix_rows(m, kCap, s, false));
+            CK(cudaStreamSynchronize(s));
+            return fix::to_host(r16, nr);
+        };
+        const auto ref = fold(false);
+        const auto ring = fix::to_host(d.ring, (size_t)kSlots * 14 * ple::kWidth);
+        const auto out = fold(true);
+        const auto after = fix::to_host(d.ring, ring.size());
+        ck.check(ref == out && !std::memcmp(ring.data(), after.data(), ring.size() * 4),
+                 "BF16 y vs f32 y: identical PLE streams and ring, 33 live of 40");
+        CK(cudaFree(r16));
+        CK(cudaFree(y16));
+    }
     // nrows = 0: nothing written.
     {
         std::vector<float> before = fix::to_host(d.R, (size_t)kCap * ple::kWidth);

@@ -353,7 +353,7 @@ In16 make_in16(const Inputs& in, int in_rows) {
 // Logical rows `rows` (buffer row j = rows[j]) in calls of `per_call` rows, each call read_chunk(ncap) on its own
 // slice of the buffers. w_in aliases w_out (as in the engine); y and mixed are apart (the engine's cY and cX).
 Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_t* emb, const In16& h,
-            const std::vector<int>& rows, int per_call, int ncap, int hc2 = 0) {
+            const std::vector<int>& rows, int per_call, int ncap, int hc2 = 0, bool compact = false) {
     const int n = (int)rows.size();
     std::vector<uint16_t> hR((size_t)n * hc::kWidth);
     std::vector<float> hy((size_t)n * hc::kHidden), hw(n * 4);
@@ -366,7 +366,11 @@ Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_
         hid[j] = h.ids[r];
     }
     CK(cudaMemcpy(b.R, hR.data(), hR.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(b.y, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    if (compact) {
+        std::vector<uint16_t> y(hy.size());
+        std::transform(hy.begin(), hy.end(), y.begin(), host_bf16);
+        CK(cudaMemcpy(b.y, y.data(), y.size() * 2, cudaMemcpyHostToDevice));
+    } else CK(cudaMemcpy(b.y, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(b.w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(b.ids, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMemset(b.mixed, 0xFF, (size_t)kR16Rows * hc::kHidden * 4));
@@ -382,6 +386,7 @@ Out16 run16(const R16Bufs& b, const hc::Module& m, hc::Source src, const uint16_
         rd.w_in = b.w + j0 * 4, rd.w_out = b.w + j0 * 4, rd.emb = emb, rd.ids = b.ids + j0, rd.ids_stride = 1;
         rd.mixed = b.mixed + j0 * hc::kHidden, rd.mixed_bf16 = b.xb + j0 * hc::kHidden, rd.mixed_f16 = b.xh + j0 * hc::kHidden;
         rd.nrows = b.nrows + k, rd.work = b.cwork, rd.hc2 = hc2;
+        if (compact) rd.y16 = reinterpret_cast<uint16_t*>(b.y) + j0 * hc::kHidden, rd.y = nullptr;
         CK(hc::read_chunk(rd, ncap, nullptr, true));
     }
     CK(cudaDeviceSynchronize());
@@ -881,6 +886,14 @@ int main(int argc, char** argv) {
         std::vector<int> sh = iota(kR16Rows);
         std::shuffle(sh.begin(), sh.end(), rng);
         const int bad = differ16(run16(b16, *c.m, c.src, emb_d, h, sh, 80, 128), kR16Rows, all, sh, inj);
+        if (c.src == hc::Source::kFold) {
+            for (int level : {0, 1, hc::kHc2Level}) {
+                const Out16 ref = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows, level);
+                const Out16 compact = run16(b16, *c.m, c.src, emb_d, h, iota(kR16Rows), kR16Rows, kR16Rows, level, true);
+                const int diffs = differ16(compact, kR16Rows, ref, iota(kR16Rows), inj);
+                ck.check(!diffs, "%s hc2=%d BF16 y vs f32 y: %d rows differ", c.name, level, diffs);
+            }
+        }
         size_t rbad = 0, xbad = 0;
         for (int r = 0; r < kR16Rows; ++r) {
             for (int i = 0; i < hc::kWidth; ++i) {

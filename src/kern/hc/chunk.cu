@@ -81,10 +81,11 @@ constexpr int kPfDown = 128;
 __device__ __forceinline__ void prefetch_rows(const Read& a, int r0, int r1, int part, int nparts) {
     if (r0 >= r1 || a.src == Source::kEmbed) return;
     const size_t es = a.R16 ? 2 : 4;   // prompt_r16: BF16 streams
-    const size_t rb = (size_t)(r1 - r0) * kWidth * es, yb = a.src == Source::kFold ? (size_t)(r1 - r0) * kHidden * 4 : 0;
+    const size_t rb = (size_t)(r1 - r0) * kWidth * es, yb = a.src == Source::kFold ? (size_t)(r1 - r0) * kHidden * (a.y16 ? 2 : 4) : 0;
     const uint8_t* rp = a.R16 ? reinterpret_cast<const uint8_t*>(a.R16 + (size_t)r0 * kWidth)
                               : reinterpret_cast<const uint8_t*>(a.R + (size_t)r0 * kWidth);
-    const uint8_t* yp = reinterpret_cast<const uint8_t*>(a.y + (size_t)r0 * kHidden);
+    const uint8_t* yp = a.y16 ? reinterpret_cast<const uint8_t*>(a.y16 + (size_t)r0 * kHidden)
+                              : reinterpret_cast<const uint8_t*>(a.y + (size_t)r0 * kHidden);
     constexpr size_t kPf = 1024;
     for (size_t o = (size_t)part * kPf; o < rb + yb; o += (size_t)nparts * kPf)
         if (o < rb) prefetch_l2(rp + o, (uint32_t)min(kPf, rb - o));
@@ -103,6 +104,14 @@ __device__ __forceinline__ uint4 ldcg16(const uint16_t* p) {
     uint4 v;
     asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
+}
+
+__device__ __forceinline__ void load_y(const Read& a, size_t off, float (&v)[8]) {
+    if (!a.y16) return ldcg8(a.y + off, v);
+    const uint4 u = ldcg16(a.y16 + off);
+    const uint32_t b[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) v[2 * k] = bf_lo(b[k]), v[2 * k + 1] = bf_hi(b[k]);
 }
 
 // prompt_r16's fold of one value (hc.h Read::R16): R' = bf16(fma(w, bf16(y), R)), R already BF16. prep and up both
@@ -130,7 +139,8 @@ __device__ __forceinline__ void source8(const Read& a, int j, int i, float (&x)[
     if (a.src == Source::kFold) {
         const float w = ldcg(a.w_in + j * 4 + i / kHidden);
         float y[8];
-        ldcg8(a.y + (size_t)j * kHidden + i % kHidden, y);
+        if constexpr (R16) load_y(a, (size_t)j * kHidden + i % kHidden, y);
+        else ldcg8(a.y + (size_t)j * kHidden + i % kHidden, y);
 #pragma unroll
         for (int k = 0; k < 8; ++k) x[k] = R16 ? fold16(w, y[k], x[k]) : __fmaf_rn(w, y[k], x[k]);
     }
@@ -396,7 +406,7 @@ __global__ void __launch_bounds__(kP2Threads, 1) prep2_kernel(const Read a, cons
         }
 #pragma unroll
         for (int c = 0; c < 4; ++c) in.r[c] = ldcg16(a.R16 + (size_t)jr * kWidth + c * kHidden + d0);
-        if (a.src == Source::kFold) ldcg8(a.y + (size_t)jr * kHidden + d0, in.y);
+        if (a.src == Source::kFold) load_y(a, (size_t)jr * kHidden + d0, in.y);
     };
     In cur{}, nxt{};
     load(j, cur);
@@ -1028,7 +1038,10 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
                 for (int e = tid; e < nr * rch; e += kUpThreads) {
                     const int row = e / rch, ch = e - row * rch;
                     const int j = base + min(kUpCols * tile + row, live - 1);
-                    cp_async16_hint(sb + kUpY + (row * kUpD + 4 * ch) * 4, a.y + (size_t)j * kHidden + d0 + 4 * ch, ef);
+                    const size_t off = (size_t)j * kHidden + d0 + 4 * ch;
+                    auto dst = sb + kUpY + (row * kUpD + 4 * ch) * 4;
+                    if (R16 && a.y16) cp_async8_hint(dst, a.y16 + off, ef);
+                    else cp_async16_hint(dst, a.y + off, ef);
                 }
                 if (tid < nr)
                     cp_async16(sb + kUpW + 16 * tid, reinterpret_cast<const float*>(ws + kCwW) + 4 * min(kUpCols * tile + tid, live - 1));
@@ -1054,7 +1067,12 @@ __global__ void __launch_bounds__(kUpThreads, 1) up_kernel(const __grid_constant
             uint8_t* sbw = su + (tile & 1) * kStg;
             for (int e = tid; e < tl * 4 * rch; e += kUpThreads) {
                 const int rc = e / rch, ch = e - rc * rch, row = rc >> 2, c = rc & 3, jl = kUpCols * tile + row;
-                const float4 y = *reinterpret_cast<const float4*>(sbw + kUpY + (row * kUpD + 4 * ch) * 4);
+                const auto yp = sbw + kUpY + (row * kUpD + 4 * ch) * 4;
+                float4 y;
+                if (R16 && a.y16) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(yp);
+                    y = make_float4(bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y));
+                } else y = *reinterpret_cast<const float4*>(yp);
                 const float w = reinterpret_cast<const float*>(sbw + kUpW)[4 * row + c];
                 if constexpr (R16) {   // fold16, the bits of prep's source8<true>; R' stays BF16 in place
                     uint2* rp = reinterpret_cast<uint2*>(sbw + kUpLo + row * kUpR16Stride * 4 + (c * kUpD + 4 * ch) * 2);
@@ -1289,6 +1307,7 @@ size_t chunk_timer_offset() { return kCwBytes > kCwTimer ? kCwTimer : 0; }
 cudaError_t read_chunk(const Read& r, int ncap, cudaStream_t stream, bool pdl) {
     using namespace detail;
     if (ncap < 1) return cudaErrorInvalidValue;
+    if (r.y16 && !r.R16) return cudaErrorInvalidValue;
     if (r.hc2 != 0 && r.hc2 != 1 && r.hc2 != kHc2Level) return cudaErrorInvalidValue;   // hc.h Read::hc2 (no level 2)
     // prompt_r16 (Read::R16): BF16 streams in prep and up; down and lo never touch R (their prefetch takes R16's bytes)
     const bool e4 = r.m.fmt == WFmt::kE4m3;
