@@ -887,3 +887,25 @@ f16 bounds as 2-byte values, 8 groups contiguous per row (2 requests per sector;
 `bound2_kernel` stores two groups per 4-byte store. `prompt_sel8`'s cell
 pieces are whole 128-byte (K) and 64-byte (V) runs per cell; the K exponent words are loaded for both K halves (64 of
 2,112 bytes per piece). `commit` copies 16-byte pieces.
+
+## Deep prompt selection on GB10
+
+The engine uses tiles of up to 1,024 rows for KV8 with Key16 when the score stride exceeds 32,768 groups.
+Set `NIBBLER_QSA_TILE_ROWS` to `256`, `512` or `1024` before opening the engine to compare tile sizes.
+Each 64-row block still slices the key range independently. The slice count stays high enough that even a
+single histogram bin containing every group in a slice fits in 16 bits. At a 1,048,576-token context,
+1,024 rows reserve 1 GiB of full-score scratch, compared with 256 MiB for 256 rows.
+
+On the production prompt path, a row with more than 32,768 groups can store each nonnegative half code
+`x` as a high byte and bits 4 through 7. One lane owns each even-aligned pair, including the final partial pair.
+The high-byte plane occupies `ld_scores` bytes at the beginning of the row. The second plane packs two
+nibbles per byte, earlier group first. This reduces active bound traffic by 25%. Full FP32 rows remain
+available for fallback. Shorter rows, decode, diagnostics that export bounds or candidates, partitioned
+selection and unaligned strides keep the 16-bit format. Set `NIBBLER_QSA_BOUND12=0` to disable packing.
+
+For a stored lower endpoint `a = x & ~15`, the exact score lies between `f16(a)` and `U(a | 15)`.
+Rounding down preserves order, so the upper byte histogram still identifies the bin containing the budget-th
+lower endpoint `L`. The first eligible code in each inclusive upper-bound search rounds down to its bin.
+Sure winners must exceed `U(L | 15)`. Uncertain groups are rescored from FP32 keys in the existing order,
+with lower group ID winning ties. If a wave outgrows shared memory, the second scan reads the same packed
+intervals. Nonfinite width or a candidate list over 4,096 entries triggers the original full-score selection.

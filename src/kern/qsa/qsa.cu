@@ -1442,6 +1442,9 @@ __global__ void __launch_bounds__(kDim) merge_kernel(const Layer L) {
 // in blocks of 32 by cp.async into a 3-stage ring. mma: A = 16 groups x 16 dims (ldmatrix), B = 16 dims x 8 rows of
 // one head; the accumulators of the 4 heads give each lane 2 rows x 2 groups with all their heads.
 constexpr int kBdWarps = 8, kBdRows = 8 * kBdWarps, kBdBlock = 32, kBdCtas = 96;
+// Packing pays for its extra exact scores only on deep rows. The dispatch is
+// per row, independent of group slice and tile boundaries (including joint chunks).
+constexpr int kPackMin = 32768;
 constexpr int kNormWord = 252;      // histogram words 252..255 of a row: A1, A2, M1, M2 (f32 bits)
 constexpr int kPickPages = 2048;    // page table entries pick_kernel keeps in shared memory (512K positions)
 constexpr int kCand = 4096;         // candidates a row keeps in shared memory; more: every group exactly (one pass)
@@ -1560,6 +1563,7 @@ __device__ __forceinline__ int kg16_offset(const Layer& L, int state) {
     return off;
 }
 
+template <bool Compact>
 __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L, int rb, int re) {
     pdl_trigger();
     __shared__ __align__(16) Bd2Shared sh;
@@ -1644,7 +1648,8 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
         // slice edges even (4-byte stores of two groups), the last one cg_max
         auto edge = [&](int y) { return y == (int)gridDim.y ? cg_max : (int)((long long)cg_max * y / gridDim.y) & ~1; };
         const int ga = edge(blockIdx.y), gb = edge(blockIdx.y + 1);
-        const int lim0 = min(gb, __shfl_sync(kFull, on, 8 * t)), lim1 = min(gb, __shfl_sync(kFull, on, 8 * t + 4));
+        const int ng0 = __shfl_sync(kFull, on, 8 * t), ng1 = __shfl_sync(kFull, on, 8 * t + 4);
+        const int lim0 = min(gb, ng0), lim1 = min(gb, ng1);
         if (ga >= gb) continue;
         // block b's keys and norms by cp.async into its stage, then this thread's arrival on full when they land.
         // Thread tid copies 16-byte pieces tid and tid + 256 of the block's 32 x 256 B keys (piece c: group c >> 4 at
@@ -1722,7 +1727,16 @@ __global__ void __launch_bounds__(32 * kBdWarps, 2) bound2_kernel(const Layer L,
                     }
                     const uint32_t pk = f16x2_rz(lo[0], lo[1]);
                     const int lim = j ? lim1 : lim0;
-                    if (gp + 1 < lim) {
+                    if (Compact && (j ? ng1 : ng0) > kPackMin) {
+                        if (gp < lim) {
+                            // 8+4 bit planes. Each pair belongs to one lane, even across slice edges.
+                            auto* hi = reinterpret_cast<uint8_t*>(out + (size_t)j * 2 * L.ld_scores);
+                            *reinterpret_cast<uint16_t*>(hi + gp) = (uint16_t)__byte_perm(pk, 0, 0x31);
+                            hi[L.ld_scores + gp / 2] = (uint8_t)(((pk >> 4) & 15u) | ((pk >> 16) & 240u));
+                            hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
+                            if (gp + 1 < lim) hist_add(hrow + 4 * kBdHistPitch * j, pk >> 16);
+                        }
+                    } else if (gp + 1 < lim) {
                         *reinterpret_cast<uint32_t*>(out + (size_t)j * 2 * L.ld_scores + gp) = pk;
                         hist_add(hrow + 4 * kBdHistPitch * j, pk & 0xffffu);
                         hist_add(hrow + 4 * kBdHistPitch * j, pk >> 16);
@@ -2100,10 +2114,13 @@ __device__ __forceinline__ float ub_of(uint32_t lb, float w) {
 // decides). U and the f16 value are non-decreasing in lb (lb <= 0x7bff: finite), so both tests are thresholds on lb:
 // sh.c_lo = the smallest lb with U(lb) >= L, sh.s_lo = the smallest with lb > H (0x7c00: none), found by warp 0
 // (32-ary search, 3 ballots each). Call with every thread of the CTA (one barrier).
+template <bool Compact = false>
 __device__ __forceinline__ void class_bounds(uint32_t lkey, float w, SelShared& sh) {
     if (threadIdx.x < 32) {
         const int lane = threadIdx.x;
-        const float l = f16_val(lkey), h = ub_of(lkey, w);
+        // Compact codes are lower endpoints of [x, x | 15]. Use the upper endpoint
+        // for U(L), and round each inclusive rejection threshold down to its bin.
+        const float l = f16_val(lkey), h = ub_of(Compact ? (lkey | 15u) : lkey, w);
         int c = 0, t = 0;   // the first x in [c, c + span) with U(x) >= L, the first with f16(x) > H
         for (int span = 32768; span > 1; span >>= 5) {
             const int step = span >> 5, xc = c + step * (lane + 1) - 1, xt = t + step * (lane + 1) - 1;
@@ -2112,7 +2129,10 @@ __device__ __forceinline__ void class_bounds(uint32_t lkey, float w, SelShared& 
             c += step * (__ffs(bc) - 1);
             t += step * (__ffs(bt) - 1);
         }
-        if (lane == 0) sh.c_lo = (uint32_t)c, sh.s_lo = (uint32_t)t;
+        if (lane == 0) {
+            sh.c_lo = Compact ? ((uint32_t)c & ~15u) : (uint32_t)c;
+            sh.s_lo = (uint32_t)t;
+        }
     }
     __syncthreads();
 }
@@ -2156,16 +2176,22 @@ __device__ __forceinline__ int gather_body(const uint16_t* row, int cg, uint32_t
     return compact<E>(nv, [&](int j) { return cand_class(key[j] >> 16, c_lo, s_lo); }, [&](int j) { return b + j; },
                       cidx, uidx, sh, nu);
 }
+template <bool Compact = false>
 __device__ __noinline__ int gather_global(const uint16_t* row, int cg, uint32_t k_in, float w, int32_t* cidx,
-                                          uint16_t* uidx, SelShared& sh, float* lf, int* nu) {
+                                          uint16_t* uidx, SelShared& sh, float* lf, int* nu, int ld = 0) {
+    auto value = [&](int i) {
+        if constexpr (!Compact) return (uint32_t)__ldcg(row + i);
+        const auto* hi = reinterpret_cast<const uint8_t*>(row);
+        return ((uint32_t)hi[i] << 8) | (((hi[ld + i / 2] >> (4 * (i & 1))) & 15u) << 4);
+    };
     uint32_t prefix, k;
-    radix_scan([&](int i) { return (uint32_t)__ldcg(row + i) << 16; }, cg, k_in, 16, true, sh, prefix, k);
+    radix_scan([&](int i) { return value(i) << 16; }, cg, k_in, 16, true, sh, prefix, k);
     *lf = f16_val(prefix >> 16);
-    class_bounds(prefix >> 16, w, sh);
+    class_bounds<Compact>(prefix >> 16, w, sh);
     const uint32_t c_lo = sh.c_lo, s_lo = sh.s_lo;
     const int seg = (cg + kSelThreads - 1) / kSelThreads;
     const int b = min(cg, (int)threadIdx.x * seg), e = min(cg, b + seg);
-    return compact<0>(e - b, [&](int j) { return cand_class(__ldcg(row + b + j), c_lo, s_lo); },
+    return compact<0>(e - b, [&](int j) { return cand_class(value(b + j), c_lo, s_lo); },
                       [&](int j) { return b + j; }, cidx, uidx, sh, nu);
 }
 
@@ -2206,6 +2232,7 @@ __device__ __forceinline__ void wave_start(const uint32_t* hist, uint32_t k_in, 
 
 // After S (ns entries, group order: groups in sidx, bounds in slb) is in shared memory: round 2 (L's low byte from bin
 // B's members of S), the classes and the compaction of the candidates.
+template <bool Compact = false>
 __device__ __forceinline__ int wave_finish(int ns, uint32_t bin, uint32_t k1, float w, int32_t* cidx, uint16_t* uidx,
                                            const uint32_t* sidx, const uint16_t* slb, SelShared& sh, float* lf, int* nu) {
     const int tid = threadIdx.x;
@@ -2220,7 +2247,7 @@ __device__ __forceinline__ int wave_finish(int ns, uint32_t bin, uint32_t k1, fl
     __syncthreads();
     const uint32_t lkey = (bin << 8) | sh.bin;
     *lf = f16_val(lkey);
-    class_bounds(lkey, w, sh);
+    class_bounds<Compact>(lkey, w, sh);
     const uint32_t c_lo = sh.c_lo, s_lo = sh.s_lo;
     // thread t's S entries 8 t .. 8 t + 7 into registers: compact writes cidx (= sidx) and uidx (over slb) only after
     // its first barrier
@@ -2233,39 +2260,62 @@ __device__ __forceinline__ int wave_finish(int ns, uint32_t bin, uint32_t k1, fl
                       cidx, uidx, sh, nu);
 }
 
-__device__ __noinline__ int gather_wave(const uint16_t* row, int cg, uint32_t k_in, float w, int32_t* cidx,
+template <bool Compact>
+__device__ __noinline__ int gather_wave(const uint16_t* row, int ld, int cg, uint32_t k_in, float w, int32_t* cidx,
                                         uint16_t* uidx, uint32_t* sidx, uint16_t* slb, SelShared& sh, float* lf,
                                         int* nu) {
     const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    constexpr int kDepth = Compact ? 2 : kWaveIn;
     if (tid < 32) wave_start(sh.hist, k_in, w, &sh.bin, &sh.k, &sh.c_lo, &sh.cnt);
     __syncthreads();
-    const uint32_t bin = sh.bin, k1 = sh.k, c0 = sh.c_lo, bound = sh.cnt;
+    const uint32_t bin = sh.bin, k1 = sh.k, bound = sh.cnt;
+    const uint32_t c0 = Compact ? (sh.c_lo & ~15u) : sh.c_lo;
     __syncthreads();   // every thread has read them (a fallback form writes them again)
     if (bound > (uint32_t)kWaveCap) return -1;
     uint32_t* tot = reinterpret_cast<uint32_t*>(sh.scan);   // [2][32]: the warps' counts of a wave, by its parity
     const int nw = (cg + kWaveLen - 1) / kWaveLen;
     auto load = [&](int wv) {
         const int g = wv * kWaveLen + 8 * tid;
+        if constexpr (Compact) {
+            if (g >= cg) return make_uint4(0u, 0u, 0u, 0u);
+            const auto* hi = reinterpret_cast<const uint8_t*>(row);
+            if (g + 8 > cg) {
+                uint32_t h[2] = {}, l = 0;
+                for (int i = 0; g + i < cg; i += 2) {
+                    h[i >> 2] |= (uint32_t)__ldcg(reinterpret_cast<const uint16_t*>(hi + g + i)) << (8 * (i & 3));
+                    l |= (uint32_t)__ldcg(hi + ld + (g + i) / 2) << (4 * i);
+                }
+                return make_uint4(h[0], h[1], l, 0u);
+            }
+            const uint2 h = __ldcg(reinterpret_cast<const uint2*>(hi + g));
+            const uint32_t l = __ldcg(reinterpret_cast<const uint32_t*>(hi + ld + g / 2));
+            return make_uint4(h.x, h.y, l, 0u);
+        }
         if (g + 8 <= cg) return __ldcg(reinterpret_cast<const uint4*>(row + g));
         uint32_t p[4] = {0u, 0u, 0u, 0u};
         for (int i = 0; i < 8 && g + i < cg; ++i) p[i >> 1] |= (uint32_t)__ldcg(row + g + i) << (16 * (i & 1));
         return make_uint4(p[0], p[1], p[2], p[3]);
     };
-    uint4 buf[kWaveIn];
+    uint4 buf[kDepth];
 #pragma unroll
-    for (int d = 0; d < kWaveIn; ++d) buf[d] = d < nw ? load(d) : make_uint4(0u, 0u, 0u, 0u);
+    for (int d = 0; d < kDepth; ++d) buf[d] = d < nw ? load(d) : make_uint4(0u, 0u, 0u, 0u);
     uint32_t base = 0;
-    for (int w0 = 0; w0 < nw; w0 += kWaveIn) {
+    for (int w0 = 0; w0 < nw; w0 += kDepth) {
 #pragma unroll
-        for (int d = 0; d < kWaveIn; ++d) {
+        for (int d = 0; d < kDepth; ++d) {
             const int wv = w0 + d;
             if (wv >= nw) break;   // the same for every thread
             const uint32_t x[4] = {buf[d].x, buf[d].y, buf[d].z, buf[d].w};
-            if (wv + kWaveIn < nw) buf[d] = load(wv + kWaveIn);
+            if (wv + kDepth < nw) buf[d] = load(wv + kDepth);
             const int g = wv * kWaveLen + 8 * tid;
+            auto value = [&](int i) {
+                if constexpr (Compact)
+                    return (((x[i >> 2] >> (8 * (i & 3))) & 255u) << 8) | (((x[2] >> (4 * i)) & 15u) << 4);
+                return (x[i >> 1] >> (16 * (i & 1))) & 0xffffu;
+            };
             uint32_t m = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) m |= (uint32_t)(g + i < cg && ((x[i >> 1] >> (16 * (i & 1))) & 0xffffu) >= c0) << i;
+            for (int i = 0; i < 8; ++i) m |= (uint32_t)(g + i < cg && value(i) >= c0) << i;
             const uint32_t cnt = __popc(m);
             uint32_t incl = cnt;
 #pragma unroll
@@ -2287,13 +2337,13 @@ __device__ __noinline__ int gather_wave(const uint16_t* row, int cg, uint32_t k_
 #pragma unroll
             for (int i = 0; i < 8; ++i)
                 if ((m >> i) & 1u) {
-                    if (p < (uint32_t)kWaveCap) sidx[p] = (uint32_t)(g + i), slb[p] = (uint16_t)(x[i >> 1] >> (16 * (i & 1)));
+                    if (p < (uint32_t)kWaveCap) sidx[p] = (uint32_t)(g + i), slb[p] = (uint16_t)value(i);
                     ++p;
                 }
         }
     }
     if (base > (uint32_t)kWaveCap) return -1;   // the same for every thread; the histogram is untouched
-    return wave_finish((int)base, bin, k1, w, cidx, uidx, sidx, slb, sh, lf, nu);
+    return wave_finish<Compact>((int)base, bin, k1, w, cidx, uidx, sidx, slb, sh, lf, nu);
 }
 
 // Partitioned pass (lever 32, 2026-12-21). gather_wave streams a deep row's bounds through one 1,024-thread CTA: one
@@ -2501,6 +2551,7 @@ struct PickTail {   // after the gather: the page table, the uncertain candidate
     };
 };
 
+template <bool Compact>
 __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb, int wave_min, int parts, int part_min) {
     pdl_trigger();
     const int rs = blockIdx.x, r = rb + rs, tid = threadIdx.x;
@@ -2522,7 +2573,8 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const int32_t* pages = L.pages + (size_t)row.state * L.ld_pages;
     for (int i = tid; i < kIdxHeads * kIdxDim; i += kSelThreads)
         (&sq[0][0])[i] = L.iq[(size_t)r * kIdxHeads * kIdxDim + i];
-    const bool wave = cg > wave_min;   // gather_wave keeps S's bounds where spg goes: load it after
+    const bool packed = Compact && cg > kPackMin;
+    const bool wave = packed || cg > wave_min;   // gather_wave keeps S's bounds where spg goes: load it after
     if (!wave)
         for (int i = tid; i <= min(cg >> 6, kPickPages - 1); i += kSelThreads) spg[i] = pages[i];
     if (tid < 256) {
@@ -2536,18 +2588,31 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
     const uint32_t kb = (uint32_t)L.budget;
     float lf;
     int nc = -1, nu;
-    const bool parted = wave && parts > 0 && cg > part_min;   // pick_part_kernel ran the pass (lever 32)
-    if (parted)
-        nc = gather_parts(reinterpret_cast<const uint32_t*>(L.scores + (size_t)rs * L.ld_scores) + L.ld_scores / 2, cg,
-                          parts, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.w.slb, pt.w.poff, sh, &lf, &nu);
-    if (wave && (!parted || nc == -2))
-        nc = gather_wave(krow, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.w.slb, sh, &lf, &nu);
-    if (nc >= 0) {
-    } else if (cg <= 4 * kSelThreads) nc = gather_body<4>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
-    else if (cg <= 8 * kSelThreads) nc = gather_body<8>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
-    else if (cg <= 16 * kSelThreads) nc = gather_body<16>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
-    else if (cg <= 32 * kSelThreads) nc = gather_body<32>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
-    else nc = gather_global(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+    if (packed) {
+        // A wave overflow need not rescore an entire deep row. The second scan still
+        // classifies the same conservative intervals. Invalid width or > kCand falls
+        // through to the native exact score + select, with its full float scratch.
+        nc = kCand + 1;
+        if (isfinite(w)) {
+            nc = gather_wave<true>(krow, L.ld_scores, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx),
+                                   pt.w.slb, sh, &lf, &nu);
+            if (nc < 0) nc = gather_global<true>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu, L.ld_scores);
+        }
+    } else {
+        const bool parted = !Compact && wave && parts > 0 && cg > part_min;   // pick_part_kernel ran the pass (lever 32)
+        if (parted)
+            nc = gather_parts(reinterpret_cast<const uint32_t*>(L.scores + (size_t)rs * L.ld_scores) + L.ld_scores / 2, cg,
+                              parts, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx), pt.w.slb, pt.w.poff, sh, &lf, &nu);
+        if (wave && (!parted || nc == -2))
+            nc = gather_wave<false>(krow, L.ld_scores, cg, kb, w, cidx, uidx, reinterpret_cast<uint32_t*>(cidx),
+                                    pt.w.slb, sh, &lf, &nu);
+        if (nc >= 0) {
+        } else if (cg <= 4 * kSelThreads) nc = gather_body<4>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+        else if (cg <= 8 * kSelThreads) nc = gather_body<8>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+        else if (cg <= 16 * kSelThreads) nc = gather_body<16>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+        else if (cg <= 32 * kSelThreads) nc = gather_body<32>(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+        else nc = gather_global(krow, cg, kb, w, cidx, uidx, sh, &lf, &nu);
+    }
     if (wave)   // the page table now (no thread reads S's bounds any more; the barrier below orders it)
         for (int i = tid; i <= min(cg >> 6, kPickPages - 1); i += kSelThreads) spg[i] = pages[i];
     const bool all = nc > kCand;
@@ -3588,7 +3653,7 @@ cudaError_t launch_pick(const Layer& L, int rows, int rb, bool tile, cudaStream_
     const int np = L.ld_scores > pm ? pick_parts(rows, tile) : 0;
     cudaError_t e = cudaSuccess;
     if (np > 0) e = launch(pick_part_kernel, dim3(np, rows), dim3(kPartThreads), 0, s, pdl, L, rb, pm);
-    if (e == cudaSuccess) e = launch(pick_kernel, dim3(rows), dim3(kSelThreads), 0, s, pdl, L, rb, g_wave_min, np, pm);
+    if (e == cudaSuccess) e = launch(pick_kernel<false>, dim3(rows), dim3(kSelThreads), 0, s, pdl, L, rb, g_wave_min, np, pm);
     return e;
 }
 
@@ -3660,13 +3725,22 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
         e = launch(reuse ? gather_key16_kernel : kg16_kernel,
                    dim3(kc < 1024 * per_cta ? (kc + per_cta - 1) / per_cta : 1024), dim3(32 * kBdWarps), 0, s, pdl, L);
     }
+    // Native bounds remain available for diagnostics, partition experiments and
+    // small/unaligned scratch. Vector loads use aligned groups of eight.
+    const char* setting = std::getenv("NIBBLER_QSA_BOUND12");
+    bool compact = (!setting || setting[0] != '0') && L.ld_scores % 8 == 0 && !L.keep_cand_list &&
+                   L.ld_scores > kPackMin && g_pick_parts <= 0 && g_wave_min == kPickWaveMin;
+#ifdef NIBBLER_ENABLE_PROBES
+    if (sample.rows) compact = false;
+#endif
     for (int t0 = 0; t0 < rows_cap && e == cudaSuccess; t0 += tile_rows) {
         const int nt = rows_cap - t0 < tile_rows ? rows_cap - t0 : tile_rows;
         // slices of the groups: about 2 CTAs per SM, and < 65,536 groups per slice (16-bit histogram counts)
         // (bound2's even slice edges add up to one group at each end: at most ceil(ld / ns) + 1 <= 65,535)
         const int nrb = (nt + kBdRows - 1) / kBdRows, ns0 = kBdCtas / nrb, ns1 = L.ld_scores / 65534 + 1;
         const int ns = ns0 > ns1 ? ns0 : ns1;
-        e = launch(bound2_kernel, dim3(nrb, ns), dim3(32 * kBdWarps), 0, s, pdl, L, t0, t0 + nt);
+        e = launch(compact ? bound2_kernel<true> : bound2_kernel<false>, dim3(nrb, ns), dim3(32 * kBdWarps), 0,
+                   s, pdl, L, t0, t0 + nt);
 #ifdef NIBBLER_ENABLE_PROBES
         if (sample.rows && e == cudaSuccess && t0 + nt == rows_cap) {
             if (sample.rows < 0 || sample.rows > nt || !sample.codes || !sample.norms) return cudaErrorInvalidValue;
@@ -3678,7 +3752,13 @@ cudaError_t prompt(const Layer& L, int rows_cap, int tile_rows, cudaStream_t s, 
                                       sample.rows, cudaMemcpyDeviceToDevice, s);
         }
 #endif
-        if (e == cudaSuccess) e = launch_pick(L, nt, t0, true, s, pdl);
+        if (e == cudaSuccess) {
+            // On deep tiles pick is faster starting with the entire grid free than
+            // sharing SMs with the tail of bound2 (the next bound can still use PDL).
+            if (compact)
+                e = launch(pick_kernel<true>, dim3(nt), dim3(kSelThreads), 0, s, false, L, t0, kPickWaveMin, 0, 0);
+            else e = launch_pick(L, nt, t0, true, s, pdl);
+        }
     }
     if (e == cudaSuccess)
         e = launch(L.kv8 ? prompt_dense_kernel<true> : prompt_dense_kernel<false>,

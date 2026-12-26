@@ -1122,6 +1122,7 @@ void check_w17(Gpu& G, qsa::Layer L, int n, int cap, int tile, bool planted) {
     CK(kern::prod_round_rows(kern::WFmt::bf16, L.out, L.ld_out, bf16, qsa::kOut, qsa::kOut, cap, live, G.s, false));
     CK(kern::w17_quant_bf16_to_k64(bf16, qsa::kOut, qsa::kOut, cap, live, ref, G.s, false));
     L.max_slots = 1;
+    L.keep_cand_list = false;   // exercise production bounds against the native diagnostic selection
     L.out = nullptr;
     if (planted) L.ikey16 = nullptr;   // plant_keys replaced only the FP32 history
     L.w17_q4 = packed;
@@ -1168,6 +1169,9 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
         CK(cudaGetLastError());
         const qsa::Layer L = g_pb.layer(G, l);
         CK(qsa::prompt(L, cap > np ? cap : np, tile, G.s));
+        // Save the native diagnostic tile before the production W17 pass reuses it for packed bounds.
+        const int last_t0 = (np - 1) / tile * tile;
+        const std::vector<float> tile_scores = d2h_rows(g_pb.scores, 0, np - last_t0, g_ld_scores);
         if (l == 0) check_w17(G, L, np, std::max(cap, np), tile, plant != 0);
         CK(qsa::commit(G.commit_args(G.slots, kMaxSlots, g_pb.rwin, qsa::scratch_rwin(kPromptCap)), G.s));
         CK(cudaStreamSynchronize(G.s));
@@ -1195,10 +1199,6 @@ void test_prompt(Gpu& G, const char* name, int seq, int p0, int np, int tile, in
             app(W.sel, d2h_rows(g_pb.sel, i, 1, qsa::kBudget));
         }
         const auto lay = G.read_layer(l);
-        // the last tile's scores are still in the tile scratch: the exact ones must equal the single rows' scores bit
-        // for bit, the others' bounds hold them
-        const int last_t0 = (np - 1) / tile * tile;
-        const std::vector<float> tile_scores = d2h_rows(g_pb.scores, 0, np - last_t0, g_ld_scores);
         TileCheck tc;
         // each checked row alone: TAIL as a single row at p would see it, then forward(1 row)
         long diff_rows = 0;
@@ -2433,6 +2433,8 @@ int main(int argc, char** argv) {
         g_pool_pages = std::max(g_pool_pages, ctx / qsa::kPageTokens + 2);
         g_ld_scores = std::max(g_ld_scores, (ctx / 4 + 3) & ~3);
     }
+    // Include a native/packed boundary inside a tile and a partial final wave.
+    if (mode == "prompt") g_ld_scores = g_pool_pages * 64;
     g_key16 = mode == "tdecode" || mode == "prompt" || mode == "prompt16";
     if (g_key16) g_rows_cap = 128;
     std::printf("KV format: %s\n", g_kv8 ? "kv8 (int8 codes, 2^e per 64 values)" : "BF16");
@@ -2482,6 +2484,9 @@ int main(int argc, char** argv) {
         test_prompt(G, "prompt 40001..40200, tile 128, infinite f16 keys", 42, 40001, 200, 128, 0, 4);
         test_prompt(G, "page edge, tile 512, partial last tile", 43, 65533, 523, 512);
         test_prompt(G, "page edge, tile 1024, partial last tile", 44, 65533, 1031, 1024);
+        test_prompt(G, "packed threshold, tile 512", 45, 131065, 523, 512);
+        test_prompt(G, "packed full-score ties", 46, 131073, 71, 64, 0, 2);
+        test_prompt(G, "packed nonfinite width", 47, 131073, 71, 64, 0, 4);
     }
     if (mode == "prompt16") {   // the prompt cases with Layer::a16 (kv8 only: NIBBLER_STAGE2=kv8)
         if (!g_kv8) check(false, "prompt16 needs kv8 pages (NIBBLER_STAGE2=kv8)");
