@@ -112,6 +112,11 @@ engine::CoreOptions core_options(const Settings& s) {
     o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
     o.ngram_cache_mib = s.ngram_cache_mib;
     o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
+    o.prompt_fp4 = s.prompt_fp4;
+    o.prompt_fp4_dense = s.prompt_fp4_dense;
+    o.prompt_fp4_moe = s.prompt_fp4_moe;
+    o.prompt_gdn_ba_fp8 = s.prompt_gdn_ba_fp8;
+    o.prompt_fp4_bf16 = s.prompt_fp4_bf16;
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
     // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
     // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /

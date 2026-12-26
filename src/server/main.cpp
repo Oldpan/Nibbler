@@ -181,6 +181,11 @@ void usage() {
         "                         chunks, maybe 1-2 %% faster, ~1.2 GB more GPU memory taken from the conversation cache)\n"
         "  --kv8                  the conversation cache as 8-bit codes: long prompts read faster and 1.86x the\n"
         "                         context fits; writing speed about the same (default: on; --no-kv8 keeps it 16-bit)\n"
+        "  --prompt-fp4           opt in to both lossy FP4 paths below for long prompt chunks (default off)\n"
+        "  --prompt-fp4-dense     W17 NVFP4 dense projections (each option also accepts --no-...)\n"
+        "  --prompt-fp4-moe       one NVFP4 term for routed experts (k4x1)\n"
+        "  --prompt-gdn-ba-fp8    FP8 GDN gate projections\n"
+        "  --prompt-fp4-bf16      BF16 GDN QKVZ with FP4 dense, FP8 gates and WY enabled\n"
         "  --prompt-k8-min N      prompts of N tokens and more are read on the 8-bit path (default 4096; 0: every\n"
         "                         prompt). 0 read the writing tests' ~1K-token prompts 13-21 %% faster with writing\n"
         "                         speed about the same (2026-12-16). That path's faster forms (16-bit inner streams\n"
@@ -314,6 +319,12 @@ int main(int argc, char** argv) {
     int qsa_key16 = -1;         // --qsa-key16, --no-qsa-key16
     bool tables_gpu = false;    // --tables-gpu
     int snapshots = -1;         // --snapshots: -1 = auto (or NIBBLER_SNAPSHOTS)
+    // Lossy prompt paths, off by default. -1 inherits the environment. Only single-sequence K8 chunks qualify.
+    int prompt_fp4 = -1;
+    int prompt_fp4_dense = -1;
+    int prompt_fp4_moe = -1;
+    int prompt_gdn_ba_fp8 = -1;
+    int prompt_fp4_bf16 = -1;
     int prompt_k8_min = -1;     // --prompt-k8-min: -1 = the engine's default (4,096 or NIBBLER_PROMPT_K8_MIN)
     int snap_stride = -1;       // --snap-stride: -1 = the server's default (8,192, or NIBBLER_SNAP_STRIDE)
     double prompt_slice_ms = 0;    // --prompt-slice-ms: 0 = one chunk part per round, the default
@@ -366,6 +377,16 @@ int main(int argc, char** argv) {
             const std::string v = next();
             snapshots = v == "auto" ? -1 : std::max(0, std::atoi(v.c_str()));
         }
+        else if (a == "--prompt-fp4") prompt_fp4 = 1;
+        else if (a == "--no-prompt-fp4") prompt_fp4 = 0;
+        else if (a == "--prompt-fp4-dense") prompt_fp4_dense = 1;
+        else if (a == "--no-prompt-fp4-dense") prompt_fp4_dense = 0;
+        else if (a == "--prompt-fp4-moe") prompt_fp4_moe = 1;
+        else if (a == "--no-prompt-fp4-moe") prompt_fp4_moe = 0;
+        else if (a == "--prompt-gdn-ba-fp8") prompt_gdn_ba_fp8 = 1;
+        else if (a == "--no-prompt-gdn-ba-fp8") prompt_gdn_ba_fp8 = 0;
+        else if (a == "--prompt-fp4-bf16") prompt_fp4_bf16 = 1;
+        else if (a == "--no-prompt-fp4-bf16") prompt_fp4_bf16 = 0;
         else if (a == "--prompt-k8-min" && has) prompt_k8_min = std::max(0, std::atoi(next().c_str()));
         else if (a == "--snap-stride" && has) snap_stride = std::max(0, std::atoi(next().c_str()));
         else if (a == "--prompt-slice-ms" && has) prompt_slice_ms = std::clamp(std::atof(next().c_str()), 0.0, 60000.0);
@@ -440,6 +461,7 @@ int main(int argc, char** argv) {
     }
     // The engine's options are read above and have no user in this build (GCC warns about each otherwise).
     (void)kv_gib, (void)prompt_chunk, (void)kv8, (void)copy_wide, (void)host_cache_gib, (void)qsa_key16;
+    (void)prompt_fp4, (void)prompt_fp4_dense, (void)prompt_fp4_moe, (void)prompt_gdn_ba_fp8, (void)prompt_fp4_bf16;
     (void)prompt_k8_min, (void)snap_stride;
     (void)tables_gpu, (void)snapshots, (void)prompt_slice_ms, (void)agent_slice_ms;
     (void)ultra, (void)ultra_k, (void)ultra_alpha, (void)ultra_sk, (void)ultra_salpha;
@@ -483,6 +505,11 @@ int main(int argc, char** argv) {
         es.kv_gib = kv_gib;
         es.prompt_chunk = prompt_chunk;
         es.kv8 = kv8;
+        es.prompt_fp4 = prompt_fp4;
+        es.prompt_fp4_dense = prompt_fp4_dense;
+        es.prompt_fp4_moe = prompt_fp4_moe;
+        es.prompt_gdn_ba_fp8 = prompt_gdn_ba_fp8;
+        es.prompt_fp4_bf16 = prompt_fp4_bf16;
         es.prompt_k8_min = prompt_k8_min;
         es.copy_wide = copy_wide;
         es.snap_stride = snap_stride;

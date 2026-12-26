@@ -82,7 +82,7 @@ struct MoeLayer {
     // error), both products on kind::mxf4nvf4 with the weights as stored. Not the bits of moe() (the engine sets it
     // only for its K8 prompt chunks, whose numerics differ from decode anyway); a8 is ignored when it is set.
     // sx, sh: the layer's input_scale of gate/up and of down (one value for all 256 experts, S04 3.4).
-    int a4 = 0;
+    int a4 = 0;   // 0 off, 1 k4x2, 2 k4x1 (only the first NVFP4 term)
     float sx = 0.f, sh = 0.f;
     // Scale codes (lever 66, README "Scale codes"): with sc5 set, gu_scales / dn_scales hold the routed experts' block
     // scales as sc5 codes (256 x kMoeGuSc5Bytes / kMoeDnSc5Bytes, the K3 tiles' bytes coded in place) and gu_ovf /

@@ -46,6 +46,7 @@
 #include "src/kern/ple/ple.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/mx8.h"
+#include "src/kern/prod/w17_fp4.h"
 #include "src/kern/prod/prod.h"
 #include "src/kern/qsa/qsa.h"
 #include "src/load/loader.h"
@@ -279,6 +280,8 @@ struct GdnLayer {
     bool w4 = false;                          // dense_w4: in is an NVFP4 (K3) matrix, in8 unused (out: out.fmt nvfp4,
                                               // or out8 with NIBBLER_W4_SKIP=gdn_out; k8: in8 or out8 has weights)
     kern::K8Matrix in8{}, out8{};
+    kern::W17Matrix in_w17{}, out_w17{};      // opt-in Phase 2 (--prompt-fp4-dense): W17 prefill matrices in place
+    kern::W17BaFp8Matrix ba_fp8{};            // opt-in Phase 2 (--prompt-gdn-ba-fp8): FP8 64-row a|b gate projection
     kern::ProdMatrix in;                      // fused [a; b; qkv; z]
     kern::ProdMatrix a, b, qkv, z;            // when the four are not contiguous
     kern::ProdMatrix out;
@@ -291,6 +294,7 @@ struct QsaLayer {
     kern::ProdMatrix q, k, v, ik, o;
     // stage 2 (kStageAttnQ/K/V/O): each of q8, k8m, v8, o8 that has weights (w != nullptr) replaces q, k, v, o
     kern::K8Matrix q8{}, k8m{}, v8{}, o8{};
+    kern::W17Matrix q_w17{}, k_w17{}, v_w17{}, ik_w17{}, o_w17{};   // opt-in Phase 2 (--prompt-fp4-dense)
     qsa::Layer L{};
     qsa::Layer Lc{};                          // the prompt chunk form (qsa::prompt)
 };
@@ -448,6 +452,9 @@ struct Core::Impl {
     // chunks' selecting rows attend with q and P rounded once to bf16 and ex2.approx (qsa::Layer::a16, kv8 only);
     // windows, the NVFP4 chunks and score mode's decode form keep the exact form
     bool a16 = false, a16_asked = false;
+    // Opt-in Phase 2 slightly-lossy prefill switches (ALL default OFF)
+    bool fp4_dense = false, fp4_moe = false, gdn_ba_fp8 = false, fp4_bf16 = false;
+    int w17_count = 0;
     int pk8_count = 0;                        // matrices with both forms
     double pk8_bytes = 0;                     // their K8 bytes (per prompt pass)
     bool w4_skip_env = false;                 // ... from NIBBLER_W4_SKIP
@@ -543,6 +550,7 @@ struct Core::Impl {
     bool qfuse = true, qfuse_gdn = true, qfuse_attn = true;
     int8_t *Q8 = nullptr, *cq8 = nullptr;
     float *QS = nullptr, *cqs = nullptr;
+    void* cw17 = nullptr;                     // W17 prompt activation scratch (aliases cq8 when large enough, else own)
     float *ple_K = nullptr, *ple_V = nullptr, *ring = nullptr;
     void *ple_work = nullptr, *hc_work = nullptr, *head_scratch = nullptr;
     float* logits = nullptr;                  // [kRows][kVocab]
@@ -1075,6 +1083,17 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_PROMPT_K4X2: {} (0, 1)", e);
         k4x2 = std::string_view(e) == "1";
     }
+    // Opt-in Phase 2 prefill switches (ALL default OFF)
+    auto opt_flag = [](int v, const char* var, bool def) {
+        if (v >= 0) return v > 0;
+        const char* e = std::getenv(var);
+        return (e && *e) ? (std::string_view(e) == "1") : def;
+    };
+    const bool fp4_master = opt_flag(opt.prompt_fp4, "NIBBLER_PROMPT_FP4", false);
+    fp4_dense = opt_flag(opt.prompt_fp4_dense, "NIBBLER_PROMPT_FP4_DENSE", fp4_master);
+    fp4_moe = opt_flag(opt.prompt_fp4_moe, "NIBBLER_PROMPT_FP4_MOE", fp4_master);
+    gdn_ba_fp8 = opt_flag(opt.prompt_gdn_ba_fp8, "NIBBLER_PROMPT_GDN_BA_FP8", false);
+    fp4_bf16 = opt_flag(opt.prompt_fp4_bf16, "NIBBLER_PROMPT_FP4_BF16", false);
     if (const char* e = std::getenv("NIBBLER_SCORE_FORM"); e && *e) {
         if (std::string_view(e) != "prompt" && std::string_view(e) != "decode")
             return fail("NIBBLER_SCORE_FORM: {} (prompt, decode)", e);
@@ -1185,6 +1204,13 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if ((!dfw && !df.empty()) || (!dfw && !dfa)) return fail("NIBBLER_GATE_DFAKE must be [mx8|i8g32|cp][w|bf], not {}", e);
         if (!opt.score) return fail("NIBBLER_GATE_DFAKE needs score mode");
     }
+    // The calibration and gate emulation paths need the original products and their input rows.
+    const char* hess_dir = std::getenv("NIBBLER_W4_HESS");
+    const bool hybrid = prompt_k8 && chunk_cap && !dfa && !dfw && !(hess_dir && *hess_dir);
+    fp4_dense &= hybrid;
+    fp4_moe &= hybrid;
+    gdn_ba_fp8 &= hybrid;
+    fp4_bf16 &= fp4_dense && gdn_ba_fp8 && gdnc;
     page_b = qsa::page_bytes(kv8);
     if (opt.qsa_key16 >= 0) key16 = opt.qsa_key16 > 0;
     else if (const char* e = std::getenv("NIBBLER_QSA_KEY16"); e && *e) {
@@ -1583,7 +1609,7 @@ Result<void> Core::Impl::init() {
                                         w4_file_count, w4_count - w4_file_count, w4_bytes / 1e6, w4_k8 / 1e6,
                                         w4_bf16 / 1e6, w4_skip_note());
     if (w4_count || w4_kept)
-        report += prompt_k8 ? std::format("prompt_k8: {} of them also K8 for prompt chunks ({:.1f} MB, behind the NVFP4 "
+        report += prompt_k8 ? std::format("prompt_k8: {} with separate prompt weights ({:.1f} MB, behind the NVFP4 "
                                           "bytes in place: no extra memory); windows NVFP4, score mode {}\n",
                                           pk8_count, pk8_bytes / 1e6, score_k8 ? "K8 (NIBBLER_SCORE_FORM=prompt)" : "NVFP4")
                             : std::string("prompt_k8: off (prompt chunks NVFP4 like the windows, A1 exact)\n");
@@ -1632,12 +1658,15 @@ Result<void> Core::Impl::init() {
                               "windows and shorter reads keep the serial scan, so those long reads are not the windows' "
                               "bits\n",
                               k8_min, score_k8 ? "too (NIBBLER_SCORE_FORM=prompt)" : "keeps the serial scan");
-    if (chunk_cap && k4x2)
+    if (chunk_cap && k4x2 && !fp4_moe)
         report += prompt_k8 ? std::format("prompt_k4x2: the K8 prompt chunks (reads of {} tokens and more) run the routed "
                                           "experts' x and h as two NVFP4 terms on mxf4nvf4 (score mode {}); decode, "
                                           "windows and shorter reads keep the layers' form\n",
                                           k8_min, score_k8 ? "too (NIBBLER_SCORE_FORM=prompt)" : "keeps the layers' form")
                             : std::string("prompt_k4x2: off, it runs in the K8 prompt chunks only and prompt_k8 is off\n");
+    if (chunk_cap)
+        report += std::format("phase2 prefill (effective): fp4_dense={} ({} W17 matrices), fp4_moe(k4x1)={}, "
+                              "gdn_ba_fp8={}, fp4_bf16={}\n", fp4_dense, w17_count, fp4_moe, gdn_ba_fp8, fp4_bf16);
     // The kernel forms of 2026-12-21 (docs/LEVERS.md 23, 26, 32; no switches since 2026-12-23): what this start runs.
     // The TMA tiles are off when the driver gives no tensor-map encoder (k8tma.cu), prompt_qfuse without dense_a8.
     {
@@ -1939,8 +1968,16 @@ Result<void> Core::Impl::layout(bool dry, size_t* total) {
         cx16 = static_cast<uint16_t*>(take(C * gdn::kValue * 2, "prompt: products"));
         if (dfa) dq16 = static_cast<uint16_t*>(take(C * std::max(gdn::kValue, qsa::kOut) * 2, "gate emulation"));
         if (a8) {
-            cq8 = static_cast<int8_t*>(take(C * std::max(gdn::kValue, qsa::kOut), "prompt: products"));
+            const size_t cq8_need = std::max(C * std::max(gdn::kValue, qsa::kOut),
+                                             fp4_dense ? kern::w17_act_bytes(chunk_cap, std::max(gdn::kValue, qsa::kOut)) : size_t{0});
+            cq8 = static_cast<int8_t*>(take(cq8_need, "prompt: products"));
             cqs = f(C * std::max(gdn::kValue, qsa::kOut) / 32, "prompt: products");
+            cw17 = cq8;
+        } else if (fp4_dense || gdn_ba_fp8) {
+            const size_t w17_need = std::max(fp4_dense ? kern::w17_act_bytes(chunk_cap, std::max(gdn::kValue, qsa::kOut)) : size_t{0},
+                                             gdn_ba_fp8 ? C * kH : size_t{0});
+            cw17 = take(w17_need, "prompt: products");
+            if (gdn_ba_fp8) cqs = f(C, "prompt: products");
         }
         cgate = static_cast<unsigned*>(take(30 * kGateWords * 4, "prompt: control copy"));
         if (!share) {
@@ -2338,15 +2375,16 @@ Result<void> Core::Impl::describe_layers() {
         M.gu_scale2 = ex.scale2;                                  // rewritten as [gu 256 | dn 256 | up 256]
         M.dn_scale2 = ex.scale2 + kern::kMoeExperts;
         M.force = nullptr;
-        // k4x2's units (prompt_k4x2): the input_scale of gate/up and of down, one value per layer (S04 3.4; checked)
+        // k4x2 / k4x1 units (prompt_k4x2 / prompt_fp4_moe): the input_scale of gate/up and of down, one value per layer (S04 3.4; checked)
+        const bool need_k4_scale = k4x2 || fp4_moe;
         if (ex.input_scale_host.size() >= 3ull * kern::kMoeExperts) {
             M.sx = ex.input_scale_host[0], M.sh = ex.input_scale_host[2];
-            for (int e = 0; e < kern::kMoeExperts && k4x2; ++e)
+            for (int e = 0; e < kern::kMoeExperts && need_k4_scale; ++e)
                 if (ex.input_scale_host[3 * e] != M.sx || ex.input_scale_host[3 * e + 1] != M.sx ||
                     ex.input_scale_host[3 * e + 2] != M.sh)
-                    return fail("prompt_k4x2: layer {} expert {}: input_scale not one value per layer", l, e);
+                    return fail("prompt_k4: layer {} expert {}: input_scale not one value per layer", l, e);
         }
-        if (k4x2 && !(M.sx > 0.f && M.sh > 0.f)) return fail("prompt_k4x2: layer {}: no expert input_scale", l);
+        if (need_k4_scale && !(M.sx > 0.f && M.sh > 0.f)) return fail("prompt_k4: layer {}: no expert input_scale", l);
         fam_bytes[3] += (256.0 + 1 + 1024 + 2048.0 * 512 / 2048) * kH * 2 + 8.0 * kExpertBytes;
     }
     // PLE (layer c.ple_layer)
@@ -2937,23 +2975,55 @@ Result<void> Core::Impl::convert_w4(const kern::ProdMatrix& m, kern::ProdMatrix*
 Result<void> Core::Impl::convert_stage2() {
     const auto t = Clock::now();
     cudaStream_t cs = stream.get();
-    auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out) -> Result<void> {
+    auto convert = [&](const kern::ProdMatrix& m, kern::K8Matrix* out, kern::W17Matrix* out_w17 = nullptr,
+                       int w17_row_off = 0, int w17_sub_m = 0) -> Result<void> {
         const size_t b8 = kern::k8_bytes(m.M, m.K);
-        if (!scratch_fits(static_cast<double>(b8))) return fail("KV pool too small for the conversion{}", kv_why());
+        const size_t b8_al = (b8 + 255) & ~size_t{255};
+        const int sub = w17_sub_m > 0 ? w17_sub_m : m.M;
+        const bool do_w17 = (out_w17 != nullptr && fp4_dense && prompt_k8 && (w17_row_off >= 0) &&
+                             (w17_row_off + sub <= m.M) && (w17_row_off % 32 == 0) && (sub % 32 == 0) && (m.K % 128 == 0));
+        const size_t w17b = do_w17 ? kern::w17_bytes(sub, m.K) : 0;
+        if (!scratch_fits(static_cast<double>(b8_al + w17b))) return fail("KV pool too small for the conversion{}", kv_why());
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
+        if (do_w17) {
+            if (b8_al + w17b > static_cast<size_t>(m.M) * m.K * 2)
+                return fail("prompt_fp4_dense: {}x{}: K8 + W17 do not fit in BF16 bytes", m.M, m.K);
+            FP4_CUDA(kern::w17_quant_from_bf16(static_cast<const uint16_t*>(m.w), m.M, m.K,
+                                               reinterpret_cast<kern::W17K64Block*>(kv_pool + b8_al), out_w17, cs,
+                                               w17_row_off, w17_sub_m));
+        }
         FP4_CUDA(kern::prod8_quantize(static_cast<const uint16_t*>(m.w), m.M, m.K, kv_pool,
                                       reinterpret_cast<float*>(kv_pool + static_cast<size_t>(m.M) * m.K), cs));
         FP4_CUDA(cudaMemcpyAsync(dst, kv_pool, b8, cudaMemcpyDeviceToDevice, cs));
+        if (do_w17) {
+            FP4_CUDA(cudaMemcpyAsync(dst + b8_al, kv_pool + b8_al, w17b, cudaMemcpyDeviceToDevice, cs));
+            out_w17->w = reinterpret_cast<const kern::W17K64Block*>(dst + b8_al);
+            ++w17_count;
+        }
         *out = kern::K8Matrix{m.M, m.K, kern::prod8_chains(m.M, m.K), dst,
                               reinterpret_cast<const float*>(dst + static_cast<size_t>(m.M) * m.K)};
         k8_freed += static_cast<double>(m.M) * m.K * 2 - static_cast<double>(b8);
         return {};
     };
-    // prompt_k8: one BF16 matrix -> NVFP4 (convert_w4, the front of its bytes) AND K8 (behind it, at the next 256 B:
-    // 9/16 + 1 of the BF16 2 bytes per value, so both fit in place). K8 is quantized first (into the KV pool, behind
-    // what convert_w4's RTN path uses there), then copied behind the NVFP4 bytes: the same values as convert() gives.
+    // Transpose calibrated bytes without re-quantizing. Keep temporary storage separate
+    // from the K3 source, including when the KV pool starts with no physical backing.
+    auto pack_w17 = [&](const kern::ProdMatrix& m, kern::W17Matrix* out, uint8_t* dst, size_t at,
+                        int off, int sub) -> Result<void> {
+        const size_t bytes = kern::w17_bytes(sub, m.K);
+        if (off < 0 || off + sub > m.M || at + bytes > static_cast<size_t>(m.M) * m.K * 2)
+            return fail("prompt_fp4_dense: invalid K3 + W17 layout for {}x{}", m.M, m.K);
+        if (!scratch_fits(static_cast<double>(bytes))) return fail("KV pool too small for W17{}", kv_why());
+        FP4_CUDA(kern::w17_pack_from_k3(m, reinterpret_cast<kern::W17K64Block*>(kv_pool), out, cs, off, sub));
+        FP4_CUDA(cudaMemcpyAsync(dst + at, kv_pool, bytes, cudaMemcpyDeviceToDevice, cs));
+        out->w = reinterpret_cast<const kern::W17K64Block*>(dst + at);
+        ++w17_count;
+        return stream.sync();
+    };
+    // prompt_k8: one BF16 matrix -> NVFP4 (convert_w4, the front of its bytes) AND K8 (or opt-in W17 when fp4_dense)
+    // behind it in place (no extra memory).
     auto both = [&](const kern::ProdMatrix& m, kern::ProdMatrix* out4, kern::K8Matrix* out8,
-                    const std::vector<W4Part>& parts) -> Result<void> {
+                    const std::vector<W4Part>& parts, kern::W17Matrix* out_w17 = nullptr, int w17_row_off = 0,
+                    int w17_sub_m = 0) -> Result<void> {
         const int M = m.M, K = m.K;
         if (dfw) {   // gate emulation of D3: the matrix stays BF16 with its MXFP8 values (score mode: prompt form only)
             if (!dfw_bf) FP4_CUDA(kern::mx8_fake_weights(static_cast<uint16_t*>(const_cast<void*>(m.w)), M, K, cs));
@@ -2963,8 +3033,20 @@ Result<void> Core::Impl::convert_stage2() {
             ++pk8_count;
             return {};
         }
-        const size_t mk = static_cast<size_t>(M) * K, b8 = kern::k8_bytes(M, K);
-        const size_t at = (mk / 16 * 9 + 255) / 256 * 256, so = (mk / 16 * 9 + 256 + 255) / 256 * 256;
+        const size_t mk = static_cast<size_t>(M) * K;
+        const size_t at = (mk / 16 * 9 + 255) / 256 * 256;
+        if (out_w17 != nullptr && fp4_dense && (M % 32 == 0) && (K % 128 == 0)) {
+            const int sub = w17_sub_m > 0 ? w17_sub_m : M;
+            const size_t w17b = kern::w17_bytes(sub, K);
+            uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
+            FP4_TRY(convert_w4(m, out4, parts));
+            FP4_TRY(pack_w17(*out4, out_w17, dst, at, w17_row_off, sub));
+            *out8 = kern::K8Matrix{};
+            ++pk8_count, pk8_bytes += static_cast<double>(w17b);
+            return {};
+        }
+        const size_t b8 = kern::k8_bytes(M, K);
+        const size_t so = (mk / 16 * 9 + 256 + 255) / 256 * 256;
         if (at + b8 > mk * 2) return fail("prompt_k8: {}x{}: NVFP4 + K8 do not fit in the BF16 bytes", M, K);
         if (!scratch_fits(static_cast<double>(so + b8))) return fail("KV pool too small for the conversion{}", kv_why());
         uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
@@ -3092,6 +3174,16 @@ Result<void> Core::Impl::convert_stage2() {
                 // K8 (then in8 / out8 hold it and the other one is NVFP4); the side file has in_proj_qkv and _z
                 // (one scale2), not _a / _b: those rows by RTN with that scale2
                 const double in_mk = (double)kGdnProj * kH, out_mk = (double)kH * gdn::kValue;
+                // Keep BA beyond all of this matrix's conversion scratch. Its final
+                // destination still contains BF16 weights that K8/RTN may read.
+                constexpr size_t ba_off = static_cast<size_t>(kGdnProj) * kH * 2;
+                constexpr size_t ba_bytes = kern::w17_ba_fp8_bytes(kH);
+                uint8_t* const in_base = static_cast<uint8_t*>(const_cast<void*>(g.in.w));
+                if (gdn_ba_fp8) {
+                    if (!scratch_fits(ba_off + ba_bytes)) return fail("KV pool too small for BA{}", kv_why());
+                    FP4_CUDA(kern::w17_ba_quant_from_bf16(static_cast<const uint16_t*>(g.in.w), kH,
+                                                          kv_pool + ba_off, &g.ba_fp8, cs));
+                }
                 // (a side file may hold _a and _b too, with the same scale2: then those rows come from it as well)
                 if (w4 && !w4_skip("gdn_in", l)) {
                     const std::string na = lname(l, "linear_attn.in_proj_a"), nb = lname(l, "linear_attn.in_proj_b");
@@ -3101,22 +3193,32 @@ Result<void> Core::Impl::convert_stage2() {
                     else parts = {{"", 64}};
                     parts.push_back({lname(l, "linear_attn.in_proj_qkv"), gdn::kQkv});
                     parts.push_back({lname(l, "linear_attn.in_proj_z"), gdn::kValue});
-                    if (prompt_k8) FP4_TRY(both(g.in, &g.in, &g.in8, parts));   // in8: prompt chunks only
+                    if (prompt_k8)
+                        FP4_TRY(both(g.in, &g.in, &g.in8, parts, &g.in_w17, gdn_ba_fp8 ? 64 : 0,
+                                     gdn_ba_fp8 ? (kGdnProj - 64) : 0));
                     else FP4_TRY(convert_w4(g.in, &g.in, parts));
                     g.w4 = true;
                     fam_bytes[1] -= in_mk * (2 - 9.0 / 16);
                 } else {
-                    FP4_TRY(convert(g.in, &g.in8));
+                    FP4_TRY(convert(g.in, &g.in8, &g.in_w17, gdn_ba_fp8 ? 64 : 0, gdn_ba_fp8 ? (kGdnProj - 64) : 0));
                     w4_kept += w4;
                     fam_bytes[1] -= in_mk - 4.0 * kGdnProj;
                 }
+                if (gdn_ba_fp8) {
+                    // Both K3+K8 and K8+W17 use less than 1.6 bytes per original weight.
+                    static_assert(ba_off * 4 / 5 + ba_bytes <= ba_off);
+                    uint8_t* dst = in_base + ba_off - ba_bytes;
+                    FP4_CUDA(cudaMemcpyAsync(dst, kv_pool + ba_off, ba_bytes, cudaMemcpyDeviceToDevice, cs));
+                    g.ba_fp8.w_fp8 = dst;
+                    g.ba_fp8.w_sc = reinterpret_cast<const float*>(dst + 64 * kH);
+                }
                 if (w4 && !w4_skip("gdn_out", l)) {
-                    if (prompt_k8) FP4_TRY(both(g.out, &g.out, &g.out8, {{lname(l, "linear_attn.out_proj"), kH}}));
+                    if (prompt_k8) FP4_TRY(both(g.out, &g.out, &g.out8, {{lname(l, "linear_attn.out_proj"), kH}}, &g.out_w17));
                     else FP4_TRY(convert_w4(g.out, &g.out, {{lname(l, "linear_attn.out_proj"), kH}}));
                     g.Lc.out16_h = true;   // prompt chunks: r as f16(bf16(r)), decode's Z16 rows (round_z)
                     fam_bytes[1] -= out_mk * (2 - 9.0 / 16);
                 } else {
-                    FP4_TRY(convert(g.out, &g.out8));
+                    FP4_TRY(convert(g.out, &g.out8, &g.out_w17));
                     w4_kept += w4;
                     fam_bytes[1] -= out_mk - 4.0 * kH;
                 }
@@ -3138,7 +3240,8 @@ Result<void> Core::Impl::convert_stage2() {
         mask_qkv = mask_o = mask_shared = m;
     }
     if (stage2g & kStageAttn) {   // each part on its own (q, k, v, o), so the gate can judge them one by one
-        auto part = [&](unsigned bit, kern::ProdMatrix QsaLayer::*bf, kern::K8Matrix QsaLayer::*k8, uint64_t mask) -> Result<void> {
+        auto part = [&](unsigned bit, kern::ProdMatrix QsaLayer::*bf, kern::K8Matrix QsaLayer::*k8,
+                        kern::W17Matrix QsaLayer::*w17m, uint64_t mask) -> Result<void> {
             if (!(stage2g & bit)) return {};
             for (int l = 0; l < kLayers; ++l) {
                 if (kind[l] == model::LayerKind::gdn || !(mask >> l & 1)) continue;
@@ -3150,7 +3253,7 @@ Result<void> Core::Impl::convert_stage2() {
                 else if (w4 && bit != kStageAttnV) {   // dense_w4: the BF16 matrix becomes an NVFP4 one (K3), no K8
                     const char* nm = bit == kStageAttnQ ? "self_attn.q_proj" : bit == kStageAttnK ? "self_attn.k_proj"
                                                                                                   : "self_attn.o_proj";
-                    if (prompt_k8) FP4_TRY(both(m, &(a.*bf), &(a.*k8), {{lname(l, nm), m.M}}));   // k8: prompt chunks
+                    if (prompt_k8) FP4_TRY(both(m, &(a.*bf), &(a.*k8), {{lname(l, nm), m.M}}, &(a.*w17m)));
                     else FP4_TRY(convert_w4(m, &(a.*bf), {{lname(l, nm), m.M}}));
                     if (bit == kStageAttnO) {
                         a.Lc.out16_h = true;   // prompt chunks: u as f16(bf16(u))
@@ -3161,40 +3264,43 @@ Result<void> Core::Impl::convert_stage2() {
                     continue;
                 }
                 fam_bytes[2] -= mk - 4.0 * m.M;
-                FP4_TRY(convert(a.*bf, &(a.*k8)));
+                FP4_TRY(convert(a.*bf, &(a.*k8), &(a.*w17m)));
             }
             return {};
         };
-        FP4_TRY(part(kStageAttnQ, &QsaLayer::q, &QsaLayer::q8, mask_qkv));
-        FP4_TRY(part(kStageAttnK, &QsaLayer::k, &QsaLayer::k8m, mask_qkv));
-        FP4_TRY(part(kStageAttnV, &QsaLayer::v, &QsaLayer::v8, mask_qkv));
-        FP4_TRY(part(kStageAttnO, &QsaLayer::o, &QsaLayer::o8, mask_o));
+        FP4_TRY(part(kStageAttnQ, &QsaLayer::q, &QsaLayer::q8, &QsaLayer::q_w17, mask_qkv));
+        FP4_TRY(part(kStageAttnK, &QsaLayer::k, &QsaLayer::k8m, &QsaLayer::k_w17, mask_qkv));
+        FP4_TRY(part(kStageAttnV, &QsaLayer::v, &QsaLayer::v8, &QsaLayer::v_w17, mask_qkv));
+        FP4_TRY(part(kStageAttnO, &QsaLayer::o, &QsaLayer::o8, &QsaLayer::o_w17, mask_o));
     }
-    // dense_w4, more coverage (2026-12-09, branch pr-w4dec): the attention matrices still BF16 after the groups above
-    // - v_proj (attn_v is not in the serving set), the index q/k projection (side file since pr-w4def) and o_proj of
-    // the layers outside kAttnOLayers (11, 15, 19) - as NVFP4 too, in every attention layer. NIBBLER_W4_SKIP types
-    // attn_v, attn_ik, attn_o (@11 etc.) leave those BF16.
     if (w4) {
         const kern::K8Matrix none{};
         for (int l = 0; l < kLayers; ++l) {
             if (kind[l] == model::LayerKind::gdn) continue;
             QsaLayer& a = qsa[qsa_index[l]];
-            auto one = [&](kern::ProdMatrix& m, const kern::K8Matrix& m8, const char* nm, const char* tag) -> Result<bool> {
+            auto one = [&](kern::ProdMatrix& m, const kern::K8Matrix& m8, kern::W17Matrix* w17m, const char* nm,
+                           const char* tag) -> Result<bool> {
                 if (w4_skip(tag, l) || m.fmt != kern::WFmt::bf16 || m8.w) return false;
                 if (std::find(dfw_m.begin(), dfw_m.end(), m.w) != dfw_m.end()) return false;   // gate emulation: stays BF16
                 const double mk = static_cast<double>(m.M) * m.K;
                 std::vector<W4Part> parts;
                 if (nm) parts.push_back({lname(l, nm), m.M});
                 const size_t k8b = kern::k8_bytes(m.M, m.K);
+                uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
                 FP4_TRY(convert_w4(m, &m, parts));
+                if (w17m != nullptr && fp4_dense && prompt_k8 && m.fmt == kern::WFmt::nvfp4 && (m.M % 32 == 0) &&
+                    (m.K % 128 == 0)) {
+                    const size_t at = (static_cast<size_t>(m.M) * m.K / 16 * 9 + 255) / 256 * 256;
+                    FP4_TRY(pack_w17(m, w17m, dst, at, 0, m.M));
+                }
                 fam_bytes[2] -= mk * (2 - 9.0 / 16);
                 w4_k8 += mk * 2 - static_cast<double>(k8b);   // the bytes before: BF16, not K8
                 w4_bf16 += mk * 2;
                 return true;
             };
-            FP4_TRY(one(a.v, a.v8, "self_attn.v_proj", "attn_v"));
-            FP4_TRY(one(a.ik, none, "self_attn.indexer.index_qk_proj", "attn_ik"));
-            auto o = one(a.o, a.o8, "self_attn.o_proj", "attn_o");
+            FP4_TRY(one(a.v, a.v8, &a.v_w17, "self_attn.v_proj", "attn_v"));
+            FP4_TRY(one(a.ik, none, &a.ik_w17, "self_attn.indexer.index_qk_proj", "attn_ik"));
+            auto o = one(a.o, a.o8, &a.o_w17, "self_attn.o_proj", "attn_o");
             if (!o) return std::unexpected(o.error());
             if (*o) {
                 a.Lc.out16_h = true;   // prompt chunks: u as f16(bf16(u))
@@ -3281,6 +3387,10 @@ Result<void> Core::Impl::convert_stage2() {
                      "K8, BF16 %.1f MB)%s\n", w4_count, w4_file_count, w4_bytes / 1e6, w4_k8 / 1e6, w4_bf16 / 1e6,
                      w4_skip_note().c_str());
     prompt_k8 = prompt_k8 && pk8_count > 0;
+    fp4_dense &= prompt_k8 && w17_count > 0;
+    fp4_moe &= prompt_k8;
+    gdn_ba_fp8 &= prompt_k8 && !gdn.empty() && gdn.front().ba_fp8.w_fp8;
+    fp4_bf16 &= fp4_dense && gdn_ba_fp8 && gdn.front().in_w17.w;
     score_k8 = score_k8 && prompt_k8;
     if (!prompt_k8) k8_min = 0;
     prompt_r16 = prompt_r16 && prompt_k8;
@@ -3295,12 +3405,14 @@ Result<void> Core::Impl::convert_stage2() {
     if (hc2) std::fprintf(stderr, "prompt_hc2: the K8 prompt chunks' hc reads run the faster kernels (level %d)\n", hc2);
     else if (hc2_asked) std::fprintf(stderr, "prompt_hc2: off (it needs prompt_r16 and prompt_k8)\n");
     if (k4x2)
-        std::fprintf(stderr, "prompt_k4x2: %s\n", prompt_k8 ? "K8 prompt chunks run the routed experts as k4x2 (two NVFP4 terms)"
-                                                          : "off (it needs prompt_k8, which is off)");
+        std::fprintf(stderr, "prompt_k4x2: %s\n",
+                     !prompt_k8 ? "off (it needs prompt_k8, which is off)"
+                     : fp4_moe  ? "overridden by --prompt-fp4-moe (routed experts run 1-term k4x1)"
+                                : "K8 prompt chunks run the routed experts as k4x2 (two NVFP4 terms)");
     if (w4_count || w4_kept)
         std::fprintf(stderr, "prompt_k8: %s\n",
-                     prompt_k8 ? std::format("{} matrices also K8 for prompt chunks ({:.1f} MB in place), score mode {}", pk8_count,
-                                             pk8_bytes / 1e6, score_k8 ? "K8" : "NVFP4").c_str()
+                     prompt_k8 ? std::format("{} prompt-side matrices in place ({:.1f} MB; {} W17 NVFP4), score mode {}",
+                                             pk8_count, pk8_bytes / 1e6, w17_count, score_k8 ? "K8" : "NVFP4").c_str()
                                : "off");
     if (prompt_k8)
         std::fprintf(stderr, "prompt_k8: reads of fewer than %d tokens run NVFP4 chunks (NIBBLER_PROMPT_K8_MIN)\n", k8_min);
@@ -3685,6 +3797,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // same values as prod_round_rows): bf16 rows into cx16 (GDN / QSA input products, the score head) or bf16 + f16
     // rows into the MoE scratch; the f32 rows (cX) only where a tap reads them.
     bool cq8x = false;   // cq8 holds the current hc read's rows
+    bool cw17x = false;  // cq8 holds the current hc read's W17 NVFP4 rows
     const uint16_t* cxh = nullptr;   // dense_w4: f16 rows of the current product input (NVFP4 matrices read these)
     auto hc_read = [&](const hc::Module& m, hc::Source src, bool f32, uint16_t* xb, uint16_t* xh) -> Result<void> {
         hc::Read rd{};
@@ -3696,6 +3809,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         rd.mixed = f32 ? cX : nullptr, rd.w_out = cWv, rd.nrows = nlive, rd.work = hc_cwork;
         rd.mixed_bf16 = xb, rd.mixed_f16 = xh;
         cq8x = false;
+        cw17x = false;
         cxh = xh;
         return gpu::check(hc::read_chunk(rd, rows, s), "hc::read_chunk");
     };
@@ -3743,6 +3857,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         if (dfake8) return prod8d(m, y, ldy);
         if (a8) {
             if (!cq8x) FP4_TRY(quant8(m.K));
+            cw17x = false;
             cq8x = true;
             return gpu::check(kern::prod8g_rows(m, cq8, m.K, cqs, y, ldy, rows, nlive, s, true,
                                                 kern::Prod8RowsLaunch{opt.k8_loop_rows}, nullptr),
@@ -3769,10 +3884,40 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         if (i < 0) return {};
         return gpu::check(hess_accum(x ? x : cx16, K, K, nlive, rows, hess[i].H, hess_n + i, s), "hess_accum");
     };
+    // Opt-in Phase 2 W17 NVFP4xNVFP4 prefill GEMM helpers (reuse cw17/cq8 activation scratch, 0 extra VRAM at 8K)
+    auto prod_w17x = [&](const kern::W17Matrix& m, float* y, int ldy, int y_off = 0) -> Result<void> {
+        if (y_off < 0 || y_off + m.M > ldy)
+            return fail("w17_gemm_f32: output slice [{}, {}) exceeds ldy {}", y_off, y_off + m.M, ldy);
+        if (!cw17x) {
+            FP4_TRY(gpu::check(kern::w17_quant_bf16_to_k64(cx16, m.K, m.K, rows, nlive, cw17, s, true),
+                               "w17_quant_bf16_to_k64"));
+            cw17x = true;
+            cq8x = false;
+        }
+        return gpu::check(kern::w17_gemm_f32(m, cw17, y + y_off, ldy, rows, nlive, s, true), "w17_gemm_f32");
+    };
+    auto prod_w17o = [&](const kern::W17Matrix& m, float* y, int ldy) -> Result<void> {
+        if (m.M > ldy) return fail("w17_gemm_f32 (out): M {} exceeds ldy {}", m.M, ldy);
+        cw17x = false;
+        cq8x = false;
+        FP4_TRY(gpu::check(kern::w17_quant_bf16_to_k64(cx16, m.K, m.K, rows, nlive, cw17, s, true),
+                           "w17_quant_bf16_to_k64 (out)"));
+        return gpu::check(kern::w17_gemm_f32(m, cw17, y, ldy, rows, nlive, s, true), "w17_gemm_f32 (out)");
+    };
+    auto prod_ba_fp8 = [&](const kern::W17BaFp8Matrix& bm, float* y, int ldy) -> Result<void> {
+        cw17x = false;
+        cq8x = false;
+        FP4_TRY(gpu::check(kern::w17_fp8_quant_act(cx16, bm.K, bm.K, rows, nlive, reinterpret_cast<uint8_t*>(cw17), cqs,
+                                                   s, true),
+                           "w17_fp8_quant_act"));
+        return gpu::check(kern::w17_ba64_fp8_gemm(bm, reinterpret_cast<const uint8_t*>(cw17), cqs, y, ldy, rows, nlive, s,
+                                                  true),
+                          "w17_ba64_fp8_gemm");
+    };
     int tap_k = 0;
     while (tap_k < 5 && kern::kDraftTapLayers[tap_k] < l0) ++tap_k;
-    auto nvfp4 = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8) {
-        return m.fmt == kern::WFmt::nvfp4 && !(pk8 && m8.w);
+    auto nvfp4 = [&](const kern::ProdMatrix& m, const kern::K8Matrix& m8, const kern::W17Matrix& mw17 = {}) {
+        return m.fmt == kern::WFmt::nvfp4 && !(pk8 && (m8.w || mw17.w));
     };
     const kern::K8Matrix no8{};
     // The dead end (README "Dead end of layer 39"): without the head (score mode) nothing reads the streams cR, the
@@ -3784,14 +3929,15 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     const bool tail_dead = !score && l1 == kLayers && hess.empty();
     for (int l = l0; l < l1; ++l) {
         const bool tap = drafter && tap_k < 5 && l == kern::kDraftTapLayers[tap_k];
-        // dense_w4: the NVFP4 in-projections read f16 rows: a GDN layer's only product is in_proj (f16 into cx16, no
-        // bf16 rows); an attention layer's q / k (NVFP4) read f16 rows in the MoE scratch's xh (free until the MLP
-        // read), its v / index key (BF16 or K8) the bf16 rows in cx16
         uint16_t *xb = cx16, *xh = nullptr;
-        if (kind[l] == model::LayerKind::gdn ? nvfp4(gdn[gdn_index[l]].in, gdn[gdn_index[l]].in8) : false) xb = nullptr, xh = cx16;
+        if (kind[l] == model::LayerKind::gdn ? nvfp4(gdn[gdn_index[l]].in, gdn[gdn_index[l]].in8, gdn[gdn_index[l]].in_w17)
+                                             : false)
+            xb = nullptr, xh = cx16;
         else if (kind[l] != model::LayerKind::gdn) {
             const QsaLayer& a = qsa[qsa_index[l]];
-            if (nvfp4(a.q, a.q8) || nvfp4(a.k, a.k8m) || nvfp4(a.v, a.v8) || nvfp4(a.ik, no8)) xh = moe_ps.xh;
+            if (nvfp4(a.q, a.q8, a.q_w17) || nvfp4(a.k, a.k8m, a.k_w17) || nvfp4(a.v, a.v8, a.v_w17) ||
+                nvfp4(a.ik, no8, a.ik_w17))
+                xh = moe_ps.xh;
         }
         FP4_TRY(hc_read(hc_attn[l], l == 0 ? hc::Source::kEmbed : l == 1 ? hc::Source::kStreams : hc::Source::kFold, tap,
                         xb, xh));
@@ -3803,8 +3949,31 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         }
         if (kind[l] == model::LayerKind::gdn) {
             const GdnLayer& g = gdn[gdn_index[l]];
-            if (g.in8.w && !nvfp4(g.in, g.in8)) {
+            const bool use_in_w17 = pk8 && g.in_w17.w != nullptr && !dfake8;
+            const bool use_ba_fp8 = pk8 && g.ba_fp8.w_fp8 != nullptr && !dfake8;
+            const bool use_in_bf16 = use_in_w17 && use_ba_fp8 && fp4_bf16 && gdnc;
+            constexpr int kCompactU16Ld = 2 * kOffM + gdn::kQkv + gdn::kValue;
+            constexpr int kCompactF32Ld = kCompactU16Ld / 2;
+            if (use_in_bf16) {
+                if (2 * kOffM + g.in_w17.M > kCompactU16Ld) return fail("W17 QKVZ exceeds the compact row");
+                FP4_TRY(prod_ba_fp8(g.ba_fp8, cproj + kOffA, kCompactF32Ld));
+                if (!cw17x) {
+                    FP4_TRY(gpu::check(kern::w17_quant_bf16_to_k64(cx16, g.in_w17.K, g.in_w17.K, rows, nlive, cw17, s, true),
+                                       "w17_quant_bf16_to_k64"));
+                    cw17x = true;
+                    cq8x = false;
+                }
+                FP4_TRY(gpu::check(kern::w17_gemm_bf16(g.in_w17, cw17, reinterpret_cast<uint16_t*>(cproj) + 128,
+                                                       kCompactU16Ld, rows, nlive, s, true),
+                                   "w17_gemm_bf16"));
+            } else if (use_in_w17 && use_ba_fp8) {
+                FP4_TRY(prod_ba_fp8(g.ba_fp8, cproj + kOffA, kGdnProj));
+                FP4_TRY(prod_w17x(g.in_w17, cproj, kGdnProj, kOffM));
+            } else if (use_in_w17) {
+                FP4_TRY(prod_w17x(g.in_w17, cproj, kGdnProj, 0));
+            } else if (g.in8.w && !nvfp4(g.in, g.in8, g.in_w17)) {
                 FP4_TRY(prod8x(g.in8, cproj, kGdnProj));
+                if (use_ba_fp8) FP4_TRY(prod_ba_fp8(g.ba_fp8, cproj + kOffA, kGdnProj));
             } else if (g.fused) {
                 FP4_TRY(prod16(g.in, cproj, kGdnProj));
             } else {
@@ -3817,29 +3986,47 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             // finished rows, the product's first tiles run on the 16 SMs the scan leaves free. The tile paths only
             // (the K8 32-row slices of small chunks wait for the whole scan).
             unsigned* gw = cgate + static_cast<size_t>(gdn_index[l]) * kGateWords;
-            // W8A8 out_proj: behind the scan too, through a gated quantization (prod8g_quantize_gated publishes its
-            // progress in words kGateQuant.. of the layer's gate block, its product's exits in word kGateQuantExit)
-            const bool o4 = nvfp4(g.out, g.out8);   // prompt_k8: out8 (K8) instead of the NVFP4 out
-            const kern::K8Matrix& go8 = o4 ? no8 : g.out8;
-            const bool out8 = go8.w && a8;
-            const bool gq8 = out8 && qf && qfuse_gdn;   // the scan writes cq8 / cqs (gdn::Layer::q8)
-            // (dense_w4: the NVFP4 tiles behind the gate, prod_rows_gated, on the f16 rows the scan writes)
-            const bool gated = !dfake8 && rows > (go8.w ? std::max(opt.k8_loop_rows, 32) : 32);
+            const bool use_out_w17 = pk8 && g.out_w17.w != nullptr && !dfake8;
+            const bool w17_qfuse = use_out_w17 && gdnc && hess.empty() && !dfa;
+            const bool o4 = !use_out_w17 && nvfp4(g.out, g.out8, g.out_w17);
+            const kern::K8Matrix& go8 = (o4 || use_out_w17) ? no8 : g.out8;
+            const bool out8 = !use_out_w17 && go8.w && a8;
+            const bool gq8 = out8 && qf && qfuse_gdn;
+            const bool gated = !dfake8 && (use_out_w17 ? w17_qfuse && rows >= 256
+                                                       : rows > (go8.w ? std::max(opt.k8_loop_rows, 32) : 32));
             gdn::Layer Lc = g.Lc;
             Lc.max_slots = ms;
+            if (use_in_bf16) {
+                uint16_t* cproj16 = reinterpret_cast<uint16_t*>(cproj);
+                Lc.a = cproj + kOffA, Lc.ld_a = kCompactF32Ld;
+                Lc.b = cproj + kOffB, Lc.ld_b = kCompactF32Ld;
+                Lc.m16 = cproj16 + 128, Lc.ld_m16 = kCompactU16Ld;
+                Lc.z16 = cproj16 + 128 + gdn::kQkv, Lc.ld_z16 = kCompactU16Ld;
+            }
             if (gated) Lc.done = gw;
-            Lc.out16_h = Lc.out16_h && o4;   // the K8 out reads bf16 rows
-            if (gq8) Lc.q8 = cq8, Lc.ld_q8 = g.out8.K, Lc.qs8 = cqs;
-            // prompt_gdnc: the chunked (WY) form on tensor cores, same Layer, same outputs, other arithmetic; only in
-            // the K8 chunks (pk8: reads of prompt_k8_min tokens and more, score mode with NIBBLER_SCORE_FORM=prompt),
-            // so short reads keep the windows' bits: a short read in another form changes the text written after it,
-            // and the drafter kept 4.5 % fewer tokens per round on the speed test's prompts (prompt_k8_min, README)
+            Lc.out16_h = Lc.out16_h && o4;   // K8 and W17 out read bf16 rows
+            if (w17_qfuse) {
+                Lc.out16 = nullptr;
+                Lc.w17_q4 = static_cast<uint8_t*>(cw17);
+                Lc.w17_s4 = Lc.w17_q4 + kern::w17_act_q_bytes(rows, g.out_w17.K);
+                Lc.w17_mpad = (rows + 127) & ~127;
+            } else if (gq8) {
+                Lc.q8 = cq8, Lc.ld_q8 = g.out8.K, Lc.qs8 = cqs;
+            }
             if (gdnc && pk8) FP4_CUDA(gdn::chunk_wy(Lc, s));
             else FP4_CUDA(gdn::chunk(Lc, s));   // r as bf16 rows into cx16 (out16)
             // the scan's words: one per (slot, value head); a joint chunk's finished slots hold kRowsDone, so the
             // smallest word is how far every slot whose rows a tile holds has come
             const kern::RowGate rg{gw, gdn::kHeads * ms, gw + kGateExit};
-            if (o4 && !gated) {
+            if (w17_qfuse) {
+                cw17x = false;
+                cq8x = false;
+                FP4_TRY(gpu::check(kern::w17_gemm_f32(g.out_w17, cw17, cY, kH, rows, nlive, s, true,
+                                                      gated ? &rg : nullptr),
+                                   "w17_gemm_f32 (out, fused)"));
+            } else if (use_out_w17) {
+                FP4_TRY(prod_w17o(g.out_w17, cY, kH));
+            } else if (o4 && !gated) {
                 FP4_TRY(prod4o(g.out, cY, kH));
             } else if (gq8) {   // behind the scan's own row gate when gated: its rows are the codes
                 cq8x = false;
@@ -3870,14 +4057,15 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             FP4_TRY(hacc(l, 1, gdn::kValue));
         } else {
             const QsaLayer& a = qsa[qsa_index[l]];
-            auto pq = [&](const kern::K8Matrix& m8, const kern::ProdMatrix& m, float* y, int ldy) -> Result<void> {
-                return m8.w && !nvfp4(m, m8) ? prod8x(m8, y, ldy) : prod16(m, y, ldy);
+            auto pq = [&](const kern::K8Matrix& m8, const kern::ProdMatrix& m, const kern::W17Matrix& mw17, float* y,
+                          int ldy) -> Result<void> {
+                if (pk8 && mw17.w && !dfake8) return prod_w17x(mw17, y, ldy);
+                return m8.w && !nvfp4(m, m8, mw17) ? prod8x(m8, y, ldy) : prod16(m, y, ldy);
             };
             if (tail_dead && l == kLayers - 1 && !tap) {
-                // k, v and the index key as below (the first K8 product quantizes the same cx16 rows q would have)
-                FP4_TRY(pq(a.k8m, a.k, cproj + kCk, kGdnProj));
-                FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
-                FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
+                FP4_TRY(pq(a.k8m, a.k, a.k_w17, cproj + kCk, kGdnProj));
+                FP4_TRY(pq(a.v8, a.v, a.v_w17, cproj + kCv, kGdnProj));
+                FP4_TRY(pq(no8, a.ik, a.ik_w17, cproj + kCik, kGdnProj));
                 qsa::Layer Lk = a.Lc;
                 Lk.max_slots = ms;
                 // KV only: no queries, no index queries; no histogram (it holds ctile rows, qsa::prep zeroes rows_cap)
@@ -3885,23 +4073,25 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
                 FP4_CUDA(qsa::prep(Lk, rows, s));
                 continue;
             }
-            FP4_TRY(pq(a.q8, a.q, cproj + kCq, kGdnProj));
-            FP4_TRY(pq(a.k8m, a.k, cproj + kCk, kGdnProj));
-            FP4_TRY(pq(a.v8, a.v, cproj + kCv, kGdnProj));
-            FP4_TRY(prod16(a.ik, cproj + kCik, kGdnProj));
-            const bool o4 = nvfp4(a.o, a.o8);   // prompt_k8: o8 (K8) instead of the NVFP4 o_proj
+            FP4_TRY(pq(a.q8, a.q, a.q_w17, cproj + kCq, kGdnProj));
+            FP4_TRY(pq(a.k8m, a.k, a.k_w17, cproj + kCk, kGdnProj));
+            FP4_TRY(pq(a.v8, a.v, a.v_w17, cproj + kCv, kGdnProj));
+            FP4_TRY(pq(no8, a.ik, a.ik_w17, cproj + kCik, kGdnProj));
+            const bool use_o_w17 = pk8 && a.o_w17.w != nullptr && !dfake8;
+            const bool o4 = !use_o_w17 && nvfp4(a.o, a.o8, a.o_w17);
             qsa::Layer Lc = a.Lc;
             Lc.max_slots = ms;
             if (joint) Lc.kg16_groups = kg16_groups;   // the selecting sequences' keys side by side (ckg16 holds them)
             Lc.out16_h = Lc.out16_h && o4;     // the K8 o_proj reads bf16 rows
             Lc.a16 = a16 && pk8;               // prompt_a16: only the K8 chunks (as prompt_gdnc), kv8 pages only
-            const bool aq8 = qf && qfuse_attn && !o4 && a.o8.w;   // the attention writes cq8 / cqs (qsa::Layer::q8)
+            const bool aq8 = !use_o_w17 && qf && qfuse_attn && !o4 && a.o8.w;
             if (aq8) Lc.q8 = cq8, Lc.ld_q8 = a.o8.K, Lc.qs8 = cqs;
             FP4_CUDA(qsa::prompt(Lc, rows, std::min(ctile, rows), s));   // u as bf16 rows into cx16 (out16)
             for (int qi = 0; qi < kQdumpLayers; ++qi)
                 if (qdump[qi] && !score && !joint && qsa_index[l] == kQdumpLayer[qi])
                     FP4_CUDA(dump_iq(Lc.iq, nlive, rows, &cctl_gpu->qslot[0].pos0, qdump[qi], qdump_rows, s));
-            if (o4) FP4_TRY(prod4o(a.o, cY, kH));
+            if (use_o_w17) FP4_TRY(prod_w17o(a.o_w17, cY, kH));
+            else if (o4) FP4_TRY(prod4o(a.o, cY, kH));
             else if (aq8) {
                 cq8x = false;
                 FP4_TRY(gpu::check(kern::prod8g_rows(a.o8, cq8, a.o8.K, cqs, cY, kH, rows, nlive, s, true,
@@ -3921,12 +4111,12 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         if (score) {   // score mode (A7): routing given per row (or its own), the experts used recorded
             kern::MoeLayer M = moe[l];
             M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
-            M.a4 = k4x2 && pk8;
+            M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
             FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
         } else {
             kern::MoeLayer M = moe[l];
-            M.a4 = k4x2 && pk8;   // prompt_k4x2: the K8 chunks only (README "k4x2 routed experts in K8 prompt chunks")
+            M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
             FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, moe_ps, s));
         }
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
@@ -3958,9 +4148,6 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
         FP4_CUDA(qsa::commit(cm, s));
     }
     if (score) {
-        // Score mode (A7): the final mixer and the canonical head product on every row (the decode path's bits,
-        // A1), in blocks of kScoreBlock rows, then the selection. The place to wire a stage-2 head (kStageHead).
-        // f32 rows too when the stage-2 head reads them (cX below; merge of prompt-x16 and gate-audit)
         FP4_TRY(hc_read(hc_mixer, hc::Source::kFold, (stage2g & kStageHead) != 0, cx16, nullptr));
         const kern::ProdMatrix head = kern::head_matrix(lm_head);
         for (int b = 0; b * kScoreBlock < rows; ++b) {
@@ -5776,9 +5963,11 @@ std::string Core::cache_fingerprint() const {
     std::string s = std::format("stage2 {:#x}; key16 {}; prompt_k8 {} min {} r16 {} hc2 {} gdnc {} a16 {} k4x2 {} qfuse {}; "
                                 "chunk {}; gdn16 {}; w4 ",
                                 m.stage2g, m.key16 ? 1 : 0, m.prompt_k8 ? 1 : 0, m.prompt_k8 ? m.k8_min : 0,
-                                m.prompt_r16 ? 1 : 0, m.hc2, m.gdnc ? 1 : 0, m.a16 ? 1 : 0, m.k4x2 ? 1 : 0, m.qfuse ? 1 : 0,
+                                m.prompt_r16 ? 1 : 0, m.hc2, m.gdnc ? 1 : 0, m.a16 ? 1 : 0, m.k4x2 && !m.fp4_moe ? 1 : 0, m.qfuse ? 1 : 0,
                                 m.opt.prompt_chunk, m.gdn16);
     s += m.w4 ? std::format("{} skip {}", m.w4_hash_got, m.w4_skip_list) : std::string("off");
+    s += std::format("; swift-hybrid-v1 fp4_dense {} fp4_moe {} gdn_ba_fp8 {} fp4_bf16 {}",
+                     m.fp4_dense, m.fp4_moe, m.gdn_ba_fp8, m.fp4_bf16);
     s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
                      m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
                      m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);

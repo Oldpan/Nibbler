@@ -208,6 +208,12 @@ struct CoreOptions {
                                     // prompt chunks run it (dense_a8, the int8 rate) while windows run NVFP4. 1 on,
                                     // 0 off (A1 exact), -1: on unless NIBBLER_PROMPT_K8=0. NOT bit-identical between
                                     // prompt chunks and windows (a deliberate exception to A1; src/engine README)
+    // Lossy prompt paths, off by default. -1 inherits the environment. Only single-sequence K8 chunks qualify.
+    int prompt_fp4 = -1;
+    int prompt_fp4_dense = -1;
+    int prompt_fp4_moe = -1;
+    int prompt_gdn_ba_fp8 = -1;
+    int prompt_fp4_bf16 = -1;
     int prompt_k8_min = -1;         // with prompt_k8: a read of fewer tokens than this runs its chunks NVFP4 (the
                                     // windows' bits, as without prompt_k8); K8 pays only on long reads. -1:
                                     // NIBBLER_PROMPT_K8_MIN, else kPromptK8MinDefault; 0: K8 for every read

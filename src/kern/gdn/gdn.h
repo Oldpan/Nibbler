@@ -122,6 +122,16 @@ struct Layer {
     int8_t* q8 = nullptr;
     int ld_q8 = 0;
     float* qs8 = nullptr;
+    // Opt-in Phase 2 W17 output (chunk_wy only): wy_norm writes BF16-rounded K-major NVFP4 codes + UE4M3 scales
+    // directly into w17_q4 / w17_s4 (matching w17_quant_bf16_to_k64 bit-for-bit, stride w17_mpad = (ncap+127)&~127).
+    uint8_t* w17_q4 = nullptr;
+    uint8_t* w17_s4 = nullptr;
+    int w17_mpad = 0;
+    // Opt-in Phase 2 BF16 QKVZ input (chunk_wy only, --prompt-fp4-bf16): halves QKVZ DRAM write+read traffic.
+    const uint16_t* m16 = nullptr;
+    int ld_m16 = 0;
+    const uint16_t* z16 = nullptr;
+    int ld_z16 = 0;
     // Optional progress words (chunk mode only; README "Out product behind the scan"): [max_slots][32], the CTA of
     // slot s and value head h stores (release) at done[32 s + h] the absolute end row of the rows it has finished
     // (r written), every 64 rows, and kern::kRowsDone (0x40000000) when it is done. A row-gated out_proj

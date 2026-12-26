@@ -1292,14 +1292,17 @@ cudaError_t routed_a8(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     return L.yfmt == kMoeYf16 ? by_shape(std::integral_constant<int, kMoeYf16>{}) : by_shape(std::integral_constant<int, kMoeYf32>{});
 }
 
-// prompt_k4x2 (MoeLayer::a4): x (f16 rows) to k4x2 rows in s.xq, then the routed kernel of moe_a8_prompt.cuh in form
-// kK4 (4 warps x 32 rows, as moe_a8's served shape) on the plan of a8::kBN-column tiles; h as k4x2 rows in s.h.
+// prompt_k4x2 / prompt_k4x1 (MoeLayer::a4 == 1: k4x2, a4 == 2: opt-in 1-term k4x1): x (f16 rows) to k4 rows in s.xq,
+// then the routed kernel of moe_a8_prompt.cuh in form kK4 or kK4x1 (4 warps x 32 rows) on the plan of a8::kBN-column tiles.
 cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap, const int* n_live,
                       const MoePromptScratch& s, cudaStream_t st, bool pdl) {
     if (!(L.sx > 0.f) || !(L.sh > 0.f)) return cudaErrorInvalidValue;
     const auto u8 = [](const void* p) { return static_cast<const uint8_t*>(p); };
     const float r6x = 1.0f / (6.0f * L.sx), r6h = 1.0f / (6.0f * L.sh);   // RN f32 on the host (tests mirror it)
-    cudaError_t e = launch(a8::xq4_kernel, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq);
+    const bool one_term = L.a4 == 2;
+    cudaError_t e = one_term
+                        ? launch(a8::xq4x1_kernel, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq)
+                        : launch(a8::xq4_kernel, ncap, 256, 0, st, pdl, xh, ld16, ncap, n_live, L.sx, r6x, s.xq);
     if (e != cudaSuccess) return e;
     a8::Params p{};
     p.qt = static_cast<const ExpertTile*>(s.qt), p.nq = s.nq, p.qdone = s.qdone;
@@ -1308,8 +1311,8 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     p.gov = u8(L.gu_ovf), p.dov = u8(L.dn_ovf);
     p.xq = s.xq, p.spair = s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
     p.sx = L.sx, p.sh = L.sh, p.r6h = r6h;
-    auto go1 = [&](auto yf, auto c5) {
-        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, a8::kK4, 0, decltype(c5)::value>;
+    auto go1 = [&](auto yf, auto fm, auto c5) {
+        auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, decltype(fm)::value, 0, decltype(c5)::value>;
         static int grid = 0;
         if (grid == 0) {
             cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem4);
@@ -1322,7 +1325,11 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
         p.L = 3 * grid / 8 + 2;
         return launch(k, grid, 128, a8::kSmem4, st, pdl, p);
     };
-    auto go = [&](auto yf) { return L.sc5 ? go1(yf, std::true_type{}) : go1(yf, std::false_type{}); };
+    auto go2 = [&](auto yf, auto fm) { return L.sc5 ? go1(yf, fm, std::true_type{}) : go1(yf, fm, std::false_type{}); };
+    auto go = [&](auto yf) {
+        return one_term ? go2(yf, std::integral_constant<int, a8::kK4x1>{})
+                        : go2(yf, std::integral_constant<int, a8::kK4>{});
+    };
     return L.yfmt == kMoeYf16 ? go(std::integral_constant<int, kMoeYf16>{}) : go(std::integral_constant<int, kMoeYf32>{});
 }
 

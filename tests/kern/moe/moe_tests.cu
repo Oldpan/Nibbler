@@ -867,6 +867,30 @@ void prompt_k4(const kt::Ckpt& ck, int layer, int N, bool check, bool timing) {
                         d ? "FAIL" : "ok");
             if (d) g_fail = 1;
         }
+        {   // opt-in Phase 2 1-term NVFP4 (k4x1, a4=2): bounded rel. rms vs A16 + deterministic across calls
+            MoeLayer L4x1 = W.L;
+            L4x1.a4 = 2;
+            CK(moe_prompt(L4x1, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
+            CK(cudaDeviceSynchronize());
+            const std::vector<float> o4x1 = kt::dev_download(outa, no);
+            CK(moe_prompt(L4x1, x, 2048, outa, 2048, N, nullptr, ps, nullptr, false));
+            CK(cudaDeviceSynchronize());
+            const std::vector<float> o4x1b = kt::dev_download(outa, no);
+            double d1 = 0, r2 = 0;
+            int bad = 0;
+            size_t diff = 0;
+            for (size_t i = 0; i < no; ++i) {
+                d1 += (static_cast<double>(o4x1[i]) - o16[i]) * (static_cast<double>(o4x1[i]) - o16[i]);
+                r2 += static_cast<double>(o16[i]) * o16[i];
+                bad += !std::isfinite(o4x1[i]);
+                diff += std::memcmp(&o4x1[i], &o4x1b[i], 4) != 0;
+            }
+            const double rel = std::sqrt(d1 / r2);
+            const bool ok1 = (bad == 0 && diff == 0 && rel < 0.15);
+            std::printf("CHECK layer %d k4x1 N=%d: vs A16 rel. rms %.4g, %d non-finite, %zu det-diff: %s\n", layer, N, rel,
+                        bad, diff, ok1 ? "ok" : "FAIL");
+            if (!ok1) g_fail = 1;
+        }
         const std::string P = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
         constexpr int kRows = 16;
         std::vector<std::vector<int>> by(256);

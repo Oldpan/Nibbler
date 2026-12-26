@@ -31,6 +31,7 @@ namespace a8 {
 
 constexpr int kH4 = 0;   // the prompt kernel's FORM: MoeLayer::a8 (W4A8, h and down int8)
 constexpr int kK4 = 3;   // MoeLayer::a4 (k4x2, prompt kernel only; below "k4x2")
+constexpr int kK4x1 = 4;                    // MoeLayer::a4 == 2 (opt-in 1-term NVFP4 prefill, Phase 2 --prompt-fp4-moe)
 
 constexpr int kBN = 64, kNI = 8, kST = 4, kU = 2, kLA = kST - kU;
 constexpr int kABytes = 8 * 512, kBBytes = kBN * 64, kStage = kABytes + kBBytes;
@@ -250,6 +251,7 @@ __global__ void __launch_bounds__(256) xq_kernel(const uint16_t* xh, int ldx, in
 // stored (codes and E4M3 block scales of the checkpoint, K3 fragment order), per K step term 0's mma then term 1's
 // into one accumulator, steps ascending; the epilogue multiplies by weight_scale_2 s. Row form: moe.h moe_a4_row_bytes.
 constexpr int kA4X = moe_a4_row_bytes(kMoeHidden), kA4H = moe_a4_row_bytes(kMoeInner);   // 2,304 and 576 bytes
+constexpr int kA4X1 = kMoeHidden / 2 + kMoeHidden / 16, kA4H1 = kMoeInner / 2 + kMoeInner / 16;   // 1,152 and 288 bytes (k4x1)
 
 // D += A B, A = 16 weight rows (codes, scales sa: lane 4g row g's 4 block bytes, lane 4g + 1 row g + 8's), B = 8 columns
 // (b0 values 8t.., b1 values 32 + 8t.. of the step; scales sb: lane 4g column g's 4 block bytes). K = 64.
@@ -325,6 +327,39 @@ __global__ void __launch_bounds__(256) xq4_kernel(const uint16_t* xh, int ldx, i
         w1 |= __shfl_sync(0xffffffffu, kb[1], base + 2 * b) << (8 * b);
     }
     if (j == 0) *reinterpret_cast<uint2*>(row + kMoeHidden + (st >> 2) * 32 + (st & 3) * 8) = make_uint2(w0, w1);
+}
+
+// Opt-in 1-term NVFP4 x quantizer (MoeLayer::a4 == 2, k4x1): half the bytes and bandwidth of xq4_kernel.
+__global__ void __launch_bounds__(256) xq4x1_kernel(const uint16_t* xh, int ldx, int ncap, const int* n_live, float s,
+                                                    float r6, uint8_t* xq) {
+    ptx::pdl_trigger();
+    ptx::pdl_wait();
+    const int n = n_live ? min(ncap, *n_live) : ncap, r = blockIdx.x;
+    if (r >= n) return;
+    const int i = threadIdx.x, st = i >> 3, j = i & 7, lane = i & 31;
+    const uint4 u = *reinterpret_cast<const uint4*>(xh + static_cast<size_t>(r) * ldx + 8 * i);
+    const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+    float v[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&uw[p]));
+        v[2 * p] = f.x, v[2 * p + 1] = f.y;
+    }
+    uint8_t* row = xq + static_cast<size_t>(r) * kA4X1;
+    float a = 0.f;
+#pragma unroll
+    for (int p = 0; p < 8; ++p) a = fmaxf(a, fabsf(v[p]));
+    a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+    float q, inv;
+    const uint32_t kb = k4_scale(a, s, r6, q, inv);
+    const uint32_t c = e2m1x4(__fmul_rn(v[0], inv), __fmul_rn(v[1], inv), __fmul_rn(v[2], inv), __fmul_rn(v[3], inv)) |
+                       e2m1x4(__fmul_rn(v[4], inv), __fmul_rn(v[5], inv), __fmul_rn(v[6], inv), __fmul_rn(v[7], inv)) << 16;
+    *reinterpret_cast<uint32_t*>(row + st * 32 + 8 * (j & 3) + 4 * (j >> 2)) = c;
+    const int base = lane & ~7;
+    uint32_t w0 = 0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) w0 |= __shfl_sync(0xffffffffu, kb, base + 2 * b) << (8 * b);
+    if (j == 0) *reinterpret_cast<uint32_t*>(row + kMoeHidden / 2 + (st >> 2) * 16 + (st & 3) * 4) = w0;
 }
 
 // ---- decode (moe(), 1..32 rows): routed gate+up and down on the jobs of the top-k kernel ------------------------

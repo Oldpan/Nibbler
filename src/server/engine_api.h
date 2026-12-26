@@ -375,6 +375,12 @@ struct Settings {
                                     // per token inside the KV pool) from which decode selects the same keys with fewer
                                     // bytes: faster writing at long context, same tokens (2026-12-17); 1 on, 0 off,
                                     // -1: on unless NIBBLER_QSA_KEY16 is set
+    // Lossy prompt paths, off by default. -1 inherits the environment. Only single-sequence K8 chunks qualify.
+    int32_t prompt_fp4 = -1;
+    int32_t prompt_fp4_dense = -1;
+    int32_t prompt_fp4_moe = -1;
+    int32_t prompt_gdn_ba_fp8 = -1;
+    int32_t prompt_fp4_bf16 = -1;
     int32_t prompt_k8_min = -1;     // prompts of this many tokens and more read on the 8-bit path (CoreOptions::
                                     // prompt_k8_min; 0: every prompt): lower reads short prompts faster, writing speed
                                     // about the same (2026-12-16); -1: the engine's default (4,096, or
