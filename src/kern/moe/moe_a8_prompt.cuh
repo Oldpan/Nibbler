@@ -39,10 +39,20 @@ struct Prep {
     Job job;
 };
 constexpr int kSmem = kOffPrep + 2 * static_cast<int>(sizeof(Prep));
-// k4x2 (kK4): no LUTs and no h maxima; the B scale ring holds 4 steps (64 columns x 32 B: both terms' block scales).
-constexpr int kOffRB4 = kOffRA + 2 * 2048;
-constexpr int kOffPrep4 = kOffRB4 + 2 * 2048;
-constexpr int kSmem4 = kOffPrep4 + 2 * static_cast<int>(sizeof(Prep));
+// Each NVFP4 term adds 32 bytes of B per column to a stage, and 16 bytes of
+// scales per column to each of the two scale slots. The A tiles are unchanged.
+template <int FORM>
+struct PromptLayout {
+    static constexpr int terms = FORM == kK4x1 ? 1 : 2;
+    static constexpr int stage = kABytes + kBN * 32 * terms;
+    static constexpr int ra = kST * stage;
+    static constexpr int rb = ra + 2 * 2048;
+    static constexpr int b_scales = kBN * 16 * terms;
+    static constexpr int prep = FORM == kH4 ? kOffPrep : rb + 2 * b_scales;
+    static constexpr int bytes = prep + 2 * static_cast<int>(sizeof(Prep));
+};
+static_assert(PromptLayout<kH4>::stage == kStage && PromptLayout<kH4>::ra == kOffRA);
+static_assert(PromptLayout<kK4>::bytes - PromptLayout<kK4x1>::bytes == 10 * 1024);
 
 constexpr int kGu = 8, kDn = 16;
 __device__ __forceinline__ bool empty(const Job& j) { return j.aux < 0; }
@@ -59,6 +69,7 @@ __device__ __forceinline__ bool down(const Job& j) { return j.aux >= 0 && (j.aux
 // SC5 (MoeLayer::sc5): the weight scales as sc5 codes, copied and expanded in their ring slots as tile_core does.
 template <int YF, int W, int MI, int MINB, int FORM, int SIM = 0, bool SC5 = false>
 __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
+    using Layout = PromptLayout<FORM>;
     constexpr bool kIsK4 = (FORM == kK4 || FORM == kK4x1);
     static_assert(W * MI == 8);
     static_assert(!kIsK4 || MI == 2, "k4: a warp's m16 tiles must be one 16-unit block of h");
@@ -96,7 +107,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     auto ksteps = [](const Job& j) { return empty(j) || (j.aux & 1) ? kMoeInner / 64 : kMoeHidden / 64; };
 
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
-    Prep* prep = reinterpret_cast<Prep*>(sm + (kIsK4 ? kOffPrep4 : kOffPrep));
+    Prep* prep = reinterpret_cast<Prep*>(sm + Layout::prep);
     // SC5: thread m's tile header word, loaded by prepare() and stored into prep one phase later (prep_next); job 0's
     // at once
     uint32_t hreg = 0;
@@ -149,8 +160,9 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     const uint8_t* safe = nullptr;
     int lj = 0, lst = 0, lslot = 0, lgA = 0, lgB = 0, lsteps = 32, pq = 0;
     bool ldup = false;   // SIM: the job's weights count as stored (2x the code bytes)
-    const uint8_t *bsrc[NC], *asrc[NC], *sasrc[NSA], *sbsrc = nullptr;
-    bool bok[NC], aok[NC], saok[NSA], sbok = false;
+    constexpr int NBC = FORM == kK4x1 ? 1 : NC;
+    const uint8_t *bsrc[NBC], *asrc[NC], *sasrc[NSA], *sbsrc = nullptr;
+    bool bok[NBC], aok[NC], saok[NSA], sbok = false;
     bool sraw[NSA];       // SC5: the item's tile is escaped (its K3 bytes from the escape table)
     uint32_t smode = 0;   // SC5: bit slot NSA + i = item i of A ring slot `slot` was copied raw
     auto refresh = [&]() {
@@ -214,7 +226,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
     };
     auto load_next = [&]() {
         if (lst == 0) refresh();
-        const uint32_t sb = sbase + lslot * kStage;
+        const uint32_t sb = sbase + lslot * Layout::stage;
 #pragma unroll
         for (int i = 0; i < NC; ++i) {
             const int q = tid + i * kNT;
@@ -234,7 +246,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             for (int i = 0; i < NSA; ++i) {
                 const int q = tid + i * kNT;
                 if (q >= 128) continue;
-                const uint32_t d = sbase + kOffRA + (lgA & 1) * 2048 + q * 16;
+                const uint32_t d = sbase + Layout::ra + (lgA & 1) * 2048 + q * 16;
                 if constexpr (SC5) {   // entry e: nibbles, plane word, header word (sc5::expand_entry's form)
                     const int e = q & 15;
                     if (sraw[i]) {
@@ -250,10 +262,11 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
                 }
             }
             if constexpr (SC5) smode = (smode & ~(((1u << NSA) - 1u) << ((lgA & 1) * NSA))) | (mode << ((lgA & 1) * NSA));
-            if constexpr (FORM == kK4)   // the activations' scales ride in the A ring's slot cadence
-                if (tid < 128) tilecore::cp16(sbase + kOffRB4 + (lgA & 1) * 2048 + tid * 16, sbsrc + (lst >> 2) * 32, sbok);
-            if constexpr (FORM == kK4x1)
-                if (tid < 64) tilecore::cp16(sbase + kOffRB4 + (lgA & 1) * 1024 + tid * 16, sbsrc + (lst >> 2) * 16, sbok);
+            if constexpr (kIsK4) {
+                if (tid < Layout::b_scales / 16)
+                    tilecore::cp16(sbase + Layout::rb + (lgA & 1) * Layout::b_scales + tid * 16,
+                                   sbsrc + (lst >> 2) * 16 * Layout::terms, sbok);
+            }
             ++lgA;
         }
         if (!kIsK4 && (lst & 7) == 0) {
@@ -282,7 +295,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         tilecore::sfor<2>([&](auto uu) {
             constexpr int u = decltype(uu)::value;
             const int st = st0 + u;
-            const uint8_t* As = sm + (u ? s1 : s0) * kStage;
+            const uint8_t* As = sm + (u ? s1 : s0) * Layout::stage;
             const uint8_t* Bs = As + kABytes;
             uint32_t A0[MI][4], A1[MI][4];
             float e[MI][4];
@@ -290,7 +303,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
             for (int mi = 0; mi < MI; ++mi) {
                 const int tl = w * MI + mi;
                 const uint4 wv = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
-                const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sm + kOffRA + (cgA & 1) * 2048 + tl * 256 + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
+                const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sm + Layout::ra + (cgA & 1) * 2048 + tl * 256 + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
                 if constexpr ((SIM & 1) != 0) {   // stored int8: the fragments as loaded, the exponents as bytes
                     const uint4 w2 = *reinterpret_cast<const uint4*>(As + tl * 512 + (lane ^ 16) * 16);
                     A0[mi][0] = wv.x, A0[mi][1] = wv.y, A0[mi][2] = wv.z, A0[mi][3] = wv.w;
@@ -341,14 +354,14 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         tilecore::sfor<2>([&](auto uu) {
             constexpr int u = decltype(uu)::value;
             const int st = st0 + u;
-            const uint8_t* As = sm + (u ? s1 : s0) * kStage;
+            const uint8_t* As = sm + (u ? s1 : s0) * Layout::stage;
             const uint8_t* Bs = As + kABytes;
             uint32_t A0[MI][4], A1[MI][4], sa[MI];
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
                 const int tl = w * MI + mi;
                 const uint4 wv = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
-                const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sm + kOffRA + (cgA & 1) * 2048 + tl * 256 + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
+                const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sm + Layout::ra + (cgA & 1) * 2048 + tl * 256 + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
                 uint32_t r01, r23;
                 if constexpr ((SIM & 2) != 0) {   // stored E4M3 + UE8M0: the fragments and the scale bytes as loaded
                     const uint4 w2 = *reinterpret_cast<const uint4*>(As + tl * 512 + (lane ^ 16) * 16);
@@ -386,18 +399,17 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         if ((st0 & 7) == 6) ++cgB;
     };
 
-    // k4x2: two K steps st0, st0 + 1 (st0 even) from stage slots s0, s1; per step and n8 tile term 0's mma, then term
-    // 1's. The weight scale word of lane (g, t): rows g (t even) / g + 8 (t odd), blocks 0..3 of the step, from the K3
+    // k4: two K steps st0, st0 + 1 (st0 even) from stage slots s0, s1; per step and n8 tile term 0's mma, then (k4x2 only)
+    // term 1's. The weight scale word of lane (g, t): rows g (t even) / g + 8 (t odd), blocks 0..3 of the step, from the K3
     // scale order (chunks 2 g, 2 g + 1 hold (g, b), (g, b + 2), (g + 8, b), (g + 8, b + 2) for b = 0, 1).
     auto compute2_k4 = [&](int s0, int s1, int st0) {
         tilecore::sfor<2>([&](auto uu) {
             constexpr int u = decltype(uu)::value;
             const int st = st0 + u;
-            const uint8_t* As = sm + (u ? s1 : s0) * kStage;
+            const uint8_t* As = sm + (u ? s1 : s0) * Layout::stage;
             const uint8_t* Bs = As + kABytes;
-            const uint8_t* ra = sm + kOffRA + (cgA & 1) * 2048 + (st & 3) * 4;
-            const uint8_t* rb = FORM == kK4x1 ? (sm + kOffRB4 + (cgA & 1) * 1024 + (st & 3) * 4)
-                                              : (sm + kOffRB4 + (cgA & 1) * 2048 + (st & 3) * 8);
+            const uint8_t* ra = sm + Layout::ra + (cgA & 1) * 2048 + (st & 3) * 4;
+            const uint8_t* rb = sm + Layout::rb + (cgA & 1) * Layout::b_scales + (st & 3) * 4 * Layout::terms;
             uint32_t A[MI][4], sa[MI];
 #pragma unroll
             for (int mi = 0; mi < MI; ++mi) {
@@ -458,7 +470,7 @@ __global__ void __launch_bounds__(32 * W, MINB) expert_kernel(Params p) {
         tilecore::cp_wait<kLA - kU>();
         if constexpr (SC5) {
             if ((st & 3) == 0) {
-                uint8_t* ring = sm + kOffRA + (cgA & 1) * 2048;
+                uint8_t* ring = sm + Layout::ra + (cgA & 1) * 2048;
 #pragma unroll
                 for (int i = 0; i < NSA; ++i) {
                     const int q = tid + i * kNT;

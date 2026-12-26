@@ -1316,18 +1316,19 @@ cudaError_t routed_a4(const MoeLayer& L, const uint16_t* xh, int ld16, int ncap,
     p.xq = s.xq, p.spair = s.spair, p.hq = reinterpret_cast<uint8_t*>(s.h), p.y = s.y;
     p.sx = L.sx, p.sh = L.sh, p.r6h = r6h;
     auto go1 = [&](auto yf, auto fm, auto c5) {
+        constexpr int bytes = a8::PromptLayout<decltype(fm)::value>::bytes;
         auto* k = a8::expert_kernel<decltype(yf)::value, 4, 2, 2, decltype(fm)::value, 0, decltype(c5)::value>;
         static int grid = 0;
         if (grid == 0) {
-            cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, a8::kSmem4);
+            cudaError_t r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
             int per = 0;
-            if (r == cudaSuccess) r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 128, a8::kSmem4);
+            if (r == cudaSuccess) r = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, k, 128, bytes);
             if (r != cudaSuccess) return r;
             if (per < 1) return cudaErrorInvalidConfiguration;
             grid = kSMs * std::min(per, 2);
         }
         p.L = 3 * grid / 8 + 2;
-        return launch(k, grid, 128, a8::kSmem4, st, pdl, p);
+        return launch(k, grid, 128, bytes, st, pdl, p);
     };
     auto go2 = [&](auto yf, auto fm) { return L.sc5 ? go1(yf, fm, std::true_type{}) : go1(yf, fm, std::false_type{}); };
     auto go = [&](auto yf) {
