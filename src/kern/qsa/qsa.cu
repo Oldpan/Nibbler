@@ -693,12 +693,104 @@ __device__ __forceinline__ void select_body(const Layer& L, int r, int rs, int c
 
 __device__ __noinline__ void select_global(const Layer& L, int r, int rs, int cg, SelShared& sh) {
     const uint32_t* key = reinterpret_cast<const uint32_t*>(L.scores + (size_t)rs * L.ld_scores);
-    uint32_t prefix, k;
-    radix_scan([&](int i) { return __ldcg(key + i); }, cg, (uint32_t)L.budget, 0, true, sh, prefix, k);
-    const int seg = (cg + kSelThreads - 1) / kSelThreads;
-    const int b = min(cg, (int)threadIdx.x * seg), e = min(cg, b + seg);
-    emit_sel<0>(e - b, prefix, k, [&](int j) { return __ldcg(key + b + j); }, [&](int j) { return b + j; },
-                L.sel + (size_t)r * kBudget, sh);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    uint32_t prefix = 0, k = (uint32_t)L.budget;
+
+    // Round 1 from precomputed top-byte histogram; when round-1 bin fits in sh.whist (<= 8,192 keys, typical case),
+    // gather all matching keys in a single coalesced pass and run rounds 2..4 entirely in shared memory.
+    if (tid == 0) sh.cnt = 0;
+    if (tid < 32) pick_bin(sh.hist, k, &sh.bin, &sh.k);
+    __syncthreads();
+    const uint32_t b1 = sh.bin, k1 = sh.k, n1 = sh.hist[b1];
+    if (n1 <= kSelThreads * 8) {
+        prefix = b1 << 24;
+        k = k1;
+        uint32_t mask = 0xff000000u;
+        uint32_t* cand = &sh.whist[0][0];
+        for (int base_g = 0; base_g < cg; base_g += 4 * kSelThreads) {
+            uint32_t vals[4];
+            const int g0 = base_g + 4 * tid;
+            if (g0 + 4 <= cg) {
+                const uint4 v = __ldcg(reinterpret_cast<const uint4*>(key + g0));
+                vals[0] = v.x, vals[1] = v.y, vals[2] = v.z, vals[3] = v.w;
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) vals[e] = g0 + e < cg ? __ldcg(key + g0 + e) : 0u;
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const bool on = (g0 + e < cg) && ((vals[e] & mask) == prefix);
+                const unsigned bal = __ballot_sync(kFull, on);
+                if (!bal) continue;
+                uint32_t dst = 0;
+                if (lane == __ffs(bal) - 1) dst = atomicAdd(&sh.cnt, (uint32_t)__popc(bal));
+                dst = __shfl_sync(kFull, dst, __ffs(bal) - 1);
+                if (on) cand[dst + __popc(bal & ((1u << lane) - 1))] = vals[e];
+            }
+        }
+        __syncthreads();
+        for (int shift = 16; shift >= 0; shift -= 8) {
+            if (tid < 256) sh.hist[tid] = 0;
+            __syncthreads();
+            for (int i = tid; i < (int)n1; i += kSelThreads) {
+                const uint32_t x = cand[i];
+                if ((x & mask) == prefix) atomicAdd(&sh.hist[(x >> shift) & 255u], 1u);
+            }
+            __syncthreads();
+            if (tid < 32) pick_bin(sh.hist, k, &sh.bin, &sh.k);
+            __syncthreads();
+            prefix |= sh.bin << shift;
+            mask |= 255u << shift;
+            k = sh.k;
+        }
+    } else {
+        radix_scan([&](int i) { return __ldcg(key + i); }, cg, (uint32_t)L.budget, 0, true, sh, prefix, k);
+    }
+    __syncthreads();
+
+    // Coalesced single-pass chunk emission (16,384 groups/chunk = 512 warp ballots in sh.whist):
+    // preserves exact ascending group index order and lower-index tie breaking.
+    uint32_t* gt_m = &sh.whist[0][0];   // 512 words
+    uint32_t* eq_m = &sh.whist[2][0];   // 512 words
+    int32_t* out = L.sel + (size_t)r * kBudget;
+    uint32_t skip = 0, out_base = 0;
+    for (int start = 0; start < cg && out_base < (uint32_t)L.budget; start += 16384) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int g = start + (j * 32 + w) * 32 + lane;
+            const uint32_t v = g < cg ? __ldcg(key + g) : 0u;
+            const unsigned gm = __ballot_sync(kFull, g < cg && v > prefix);
+            const unsigned em = __ballot_sync(kFull, g < cg && v == prefix);
+            if (lane == 0) {
+                gt_m[j * 32 + w] = gm;
+                eq_m[j * 32 + w] = em;
+            }
+        }
+        __syncthreads();
+        uint32_t ties = tid < 512 ? eq_m[tid] : 0u;
+        const uint32_t nt = __popc(ties);
+        const uint32_t eq_before = skip + (uint32_t)block_excl_scan((unsigned long long)nt, sh.scan);
+        uint32_t bits = tid < 512 ? gt_m[tid] : 0u;
+        const int take = min((int)nt, max(0, (int)k - (int)eq_before));
+        for (int i = 0; i < take; ++i) {
+            bits |= ties & -ties;
+            ties &= ties - 1u;
+        }
+        const uint32_t num = __popc(bits);
+        const uint32_t pos_in_chunk = (uint32_t)block_excl_scan((unsigned long long)num, sh.scan);
+        if (tid == 511) {
+            sh.bin = eq_before + nt;
+            sh.k = out_base + pos_in_chunk + num;
+        }
+        uint32_t p = out_base + pos_in_chunk;
+        while (bits) {
+            out[p++] = start + tid * 32 + (__ffs(bits) - 1);
+            bits &= bits - 1u;
+        }
+        __syncthreads();
+        skip = sh.bin;
+        out_base = sh.k;
+    }
 }
 
 __device__ __forceinline__ void select_row(const Layer& L, int r, int rs, int cg, SelShared& sh) {
@@ -2409,9 +2501,9 @@ __global__ void __launch_bounds__(kSelThreads) pick_kernel(const Layer L, int rb
             if (cidx[i] < 0) csc[i] = ~0u;
     const uint8_t* kgbase = L.pool + (size_t)L.layer * layer_bytes(L.kv8) + layer_kg(L.kv8);
     float* srow = L.scores + (size_t)rs * L.ld_scores;
-    // the tests' copy of the candidates (if it fits the upper half of the scratch row)
+    // the tests' copy of the candidates (if requested and it fits the upper half of the scratch row)
     uint32_t* list = reinterpret_cast<uint32_t*>(srow) + L.ld_scores / 2;
-    const bool keep = !all && 3 + 2 * nc <= L.ld_scores / 2;
+    const bool keep = L.keep_cand_list && !all && 3 + 2 * nc <= L.ld_scores / 2;
     if (keep && tid == 0) list[0] = (uint32_t)nc, list[1] = __float_as_uint(lf), list[2] = __float_as_uint(w);
     // 4 groups per warp and step, 8 lanes each (lane c reads 16 bytes at 16 (c + 8 m): 128 contiguous bytes per m)
     const int lane = tid & 31, c = lane & 7;

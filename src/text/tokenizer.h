@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -57,10 +58,16 @@ private:
     TokenId lookup(const std::uint8_t* p, std::size_t n) const;   // rank of exactly these bytes, or -1
     TokenId lookup_hashed(const std::uint8_t* p, std::size_t n, std::uint64_t hash) const;
     void encode_valid(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const;
+    void encode_valid_uncached(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const;
+    void encode_valid_serial(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const;
     void encode_piece(const std::uint8_t* p, std::size_t n, std::vector<TokenId>& out) const;
     void merge_short(const std::uint8_t* p, std::size_t n, std::vector<TokenId>& out) const;
     void merge_long(const std::uint8_t* p, std::size_t n, std::vector<TokenId>& out) const;
     void encode_specials(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const;
+
+    struct PrefixCache;
+    static std::shared_ptr<PrefixCache> make_prefix_cache();
+    std::shared_ptr<PrefixCache> prefix_cache_;
 
     std::vector<char> blob_;               // bytes of every token, by id (special tokens: their text)
     std::vector<std::uint32_t> offset_;    // vocab_size_ + 1 offsets into blob_

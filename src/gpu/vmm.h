@@ -28,8 +28,9 @@ public:
     uint8_t* base() const noexcept { return base_; }
     size_t chunk_bytes() const noexcept { return chunk_; }
     size_t chunks() const noexcept { return handles_.size(); }
-    bool mapped(size_t c) const noexcept { return handles_[c] != 0; }
-    size_t mapped_bytes() const noexcept { return mapped_ * chunk_; }
+    bool mapped(size_t c) const noexcept { return handles_[c].ready; }
+    // Physical bytes still held, including handles awaiting a retry after a failed release.
+    size_t mapped_bytes() const noexcept { return held_ * chunk_; }
     // Creates chunk c's physical memory and maps it read-write for the GPU (nothing if it is mapped). A failure (out
     // of memory: the message says so, memplan.h memory_failure) leaves it unmapped.
     Result<void> map(size_t c);
@@ -40,8 +41,13 @@ private:
     VirtualRange() = default;
     uint8_t* base_ = nullptr;
     size_t chunk_ = 0;
-    size_t mapped_ = 0;
-    std::vector<unsigned long long> handles_;   // CUmemGenericAllocationHandle per chunk, 0: not mapped
+    struct Chunk {
+        unsigned long long handle = 0;   // retained until cuMemRelease succeeds
+        bool bound = false;               // cuMemMap succeeded and cuMemUnmap has not
+        bool ready = false;               // also accessible by the GPU
+    };
+    size_t held_ = 0;
+    std::vector<Chunk> handles_;
 };
 
 }  // namespace fp4::gpu

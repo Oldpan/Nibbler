@@ -2,8 +2,15 @@
 // from single bytes and repeatedly join the adjacent pair whose joined bytes have the lowest rank (the leftmost such
 // pair if the same bytes occur twice) until no adjacent pair joins to a token.
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "src/text/hash.h"
 #include "src/text/split.h"
@@ -24,14 +31,13 @@ struct LongScratch {
 };
 thread_local LongScratch t_long;
 
-// Pieces that are not one token cost a merge (about twenty table lookups); the same words come back again and again
-// (identifiers in code, words in prose), so each thread keeps the last result per hash slot. Direct-mapped, fixed
-// size, allocated on the thread's first merge.
-constexpr std::size_t kCacheBytes = 32;    // longer pieces are not kept
-constexpr std::size_t kCacheIds = 8;       // nor pieces of more tokens
-constexpr std::size_t kCacheEntries = 8192;
+// Expanded thread-local direct-mapped piece memoization table (keyed per Tokenizer instance).
+constexpr std::size_t kCacheBytes = 48;    // longer pieces are not kept
+constexpr std::size_t kCacheIds = 12;      // nor pieces of more tokens
+constexpr std::size_t kCacheEntries = 32768;
 struct CacheEntry {
     std::uint64_t hash;
+    const Tokenizer* owner;
     std::uint8_t len;    // 0 = empty
     std::uint8_t count;
     TokenId ids[kCacheIds];
@@ -39,7 +45,208 @@ struct CacheEntry {
 };
 thread_local std::unique_ptr<CacheEntry[]> t_cache;
 
+// Persistent lock-free work-stealing tokenizer worker pool (try_to_lock avoids oversubscription when
+// multiple HTTP threads tokenize concurrently).
+class TokWorkerPool {
+public:
+    using TaskFn = void (*)(const void* ctx, std::size_t idx);
+
+    explicit TokWorkerPool(std::size_t n_workers) : n_workers_(n_workers) {
+        workers_.reserve(n_workers_);
+        for (std::size_t w = 0; w < n_workers_; ++w) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~TokWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    std::size_t concurrency() const { return n_workers_ + 1; }
+
+    void run(std::size_t n_tasks, TaskFn fn, const void* ctx) {
+        if (n_tasks == 0) return;
+        if (n_tasks == 1 || n_workers_ == 0) {
+            for (std::size_t i = 0; i < n_tasks; ++i) fn(ctx, i);
+            return;
+        }
+        std::unique_lock<std::mutex> dlk(dispatch_mtx_, std::try_to_lock);
+        if (!dlk.owns_lock()) {
+            for (std::size_t i = 0; i < n_tasks; ++i) fn(ctx, i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            fn_ = fn;
+            ctx_ = ctx;
+            n_tasks_ = n_tasks;
+            next_idx_.store(0, std::memory_order_relaxed);
+            active_workers_ = n_workers_;
+            ++epoch_;
+        }
+        cv_work_.notify_all();
+        while (true) {
+            const std::size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_tasks) break;
+            fn(ctx, idx);
+        }
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_done_.wait(lk, [this]() { return active_workers_ == 0; });
+        }
+    }
+
+private:
+    void worker_loop() {
+        std::uint64_t seen_epoch = 0;
+        while (true) {
+            TaskFn fn = nullptr;
+            const void* ctx = nullptr;
+            std::size_t n_tasks = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_work_.wait(lk, [&]() { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                fn = fn_;
+                ctx = ctx_;
+                n_tasks = n_tasks_;
+            }
+            while (true) {
+                const std::size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n_tasks) break;
+                fn(ctx, idx);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (--active_workers_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::size_t n_workers_ = 0;
+    std::vector<std::thread> workers_;
+    std::mutex dispatch_mtx_;
+    std::mutex mtx_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::uint64_t epoch_ = 0;
+    std::size_t active_workers_ = 0;
+    bool stop_ = false;
+    TaskFn fn_ = nullptr;
+    const void* ctx_ = nullptr;
+    std::size_t n_tasks_ = 0;
+    std::atomic<std::size_t> next_idx_{0};
+};
+
+TokWorkerPool& tok_pool() {
+    static TokWorkerPool pool([]() -> std::size_t {
+        if (const char* e = std::getenv("NIBBLER_TOK_THREADS"); e && *e) {
+            const int v = std::atoi(e);
+            if (v <= 1) return 0;
+            return static_cast<std::size_t>(std::min(v - 1, 16));
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw <= 1) return 0;
+        return static_cast<std::size_t>(std::min<unsigned>(hw - 1, 8));
+    }());
+    return pool;
+}
+
+bool prefix_cache_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("NIBBLER_TOK_PREFIX_CACHE");
+        return !(e && std::string_view(e) == "0");
+    }();
+    return on;
+}
+
+// Exact Qwen4 BPE invariant cut: immediately after '\n' when next byte is printable non-space ASCII (0x21..0x7E).
+// No Qwen4 piece in split.h can cross such a boundary or depend on lookahead past it.
+inline bool is_exact_cut(const std::uint8_t* s, std::size_t cut, std::size_t n) {
+    if (cut == 0 || cut >= n) return false;
+    if (s[cut - 1] != '\n') return false;
+    const std::uint8_t nxt = s[cut];
+    return nxt > 0x20 && nxt < 0x7F;
+}
+
+struct ChunkSpan {
+    std::size_t start;
+    std::size_t len;
+};
+
+void build_exact_chunks(const std::uint8_t* s, std::size_t n, std::size_t target_bytes,
+                        std::vector<ChunkSpan>& chunks) {
+    std::size_t pos = 0;
+    while (pos < n) {
+        if (n - pos <= target_bytes + (target_bytes >> 2)) {
+            chunks.push_back({pos, n - pos});
+            break;
+        }
+        std::size_t k = pos + target_bytes;
+        std::size_t found = 0;
+        while (k < n) {
+            const void* nl = std::memchr(s + k - 1, '\n', n - (k - 1));
+            if (!nl) break;
+            const std::size_t cut = static_cast<std::size_t>(static_cast<const std::uint8_t*>(nl) - s) + 1;
+            if (cut >= n) break;
+            if (is_exact_cut(s, cut, n)) {
+                found = cut;
+                break;
+            }
+            k = cut + 1;
+        }
+        if (found == 0) {
+            chunks.push_back({pos, n - pos});
+            break;
+        }
+        chunks.push_back({pos, found - pos});
+        pos = found;
+    }
+}
+
+std::size_t longest_common_prefix(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
+    std::size_t i = 0;
+    constexpr std::size_t kBlock = 4096;
+    while (i + kBlock <= n && std::memcmp(a + i, b + i, kBlock) == 0) i += kBlock;
+    while (i + 64 <= n && std::memcmp(a + i, b + i, 64) == 0) i += 64;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
 }  // namespace
+
+struct Tokenizer::PrefixCache {
+    static constexpr std::size_t kMinBytes = 4096;
+    static constexpr std::size_t kMaxBytes = 4u << 20;   // 4 MiB max cached prompt per slot (~1M tokens)
+    static constexpr std::size_t kSlots = 16;
+
+    struct Checkpoint {
+        std::size_t byte_off;
+        std::size_t tok_off;
+    };
+    struct Entry {
+        std::uint64_t h4k = 0;
+        std::uint64_t stamp = 0;
+        std::string text;
+        std::vector<TokenId> ids;
+        std::vector<Checkpoint> cuts;   // sorted ascending by byte_off, all exact invariant cuts
+    };
+
+    std::mutex mtx;
+    std::uint64_t clock = 0;
+    Entry entries[kSlots];
+};
+
+std::shared_ptr<Tokenizer::PrefixCache> Tokenizer::make_prefix_cache() {
+    return std::make_shared<Tokenizer::PrefixCache>();
+}
 
 TokenId Tokenizer::lookup(const std::uint8_t* p, std::size_t n) const {
     return lookup_hashed(p, n, detail::hash_bytes(p, n));
@@ -57,12 +264,186 @@ TokenId Tokenizer::lookup_hashed(const std::uint8_t* p, std::size_t n, std::uint
     }
 }
 
-void Tokenizer::encode_valid(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const {
+void Tokenizer::encode_valid_serial(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const {
     std::size_t p = 0;
     while (p < n) {
         const std::size_t e = detail::piece_end(s, p, n);
         encode_piece(s + p, e - p, out);
         p = e;
+    }
+}
+
+void Tokenizer::encode_valid_uncached(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const {
+    TokWorkerPool& pool = tok_pool();
+    if (n < 196608 || pool.concurrency() <= 1) {
+        encode_valid_serial(s, n, out);
+        return;
+    }
+    const std::size_t target = std::max<std::size_t>(8192, n / (pool.concurrency() * 2));
+    std::vector<ChunkSpan> chunks;
+    chunks.reserve(pool.concurrency() * 3);
+    build_exact_chunks(s, n, target, chunks);
+    if (chunks.size() <= 1) {
+        encode_valid_serial(s, n, out);
+        return;
+    }
+    std::vector<std::vector<TokenId>> partial(chunks.size());
+    struct Ctx {
+        const Tokenizer* tok;
+        const std::uint8_t* s;
+        const std::vector<ChunkSpan>* chunks;
+        std::vector<std::vector<TokenId>>* partial;
+    } ctx{this, s, &chunks, &partial};
+
+    pool.run(
+        chunks.size(),
+        [](const void* p, std::size_t idx) {
+            const auto* c = static_cast<const Ctx*>(p);
+            const ChunkSpan sp = (*c->chunks)[idx];
+            auto& dst = (*c->partial)[idx];
+            dst.reserve(sp.len / 3 + 16);
+            c->tok->encode_valid_serial(c->s + sp.start, sp.len, dst);
+        },
+        &ctx);
+
+    std::size_t add = 0;
+    for (const auto& v : partial) add += v.size();
+    out.reserve(out.size() + add);
+    for (const auto& v : partial) out.insert(out.end(), v.begin(), v.end());
+}
+
+void Tokenizer::encode_valid(const std::uint8_t* s, std::size_t n, std::vector<TokenId>& out) const {
+    if (!prefix_cache_ || !prefix_cache_enabled() || n < PrefixCache::kMinBytes || n > PrefixCache::kMaxBytes) {
+        encode_valid_uncached(s, n, out);
+        return;
+    }
+    const std::uint64_t h4k = detail::hash_bytes(s, PrefixCache::kMinBytes);
+    std::size_t hit_byte = 0;
+    std::size_t hit_slot = PrefixCache::kSlots;
+    std::vector<TokenId> reused;
+    std::vector<PrefixCache::Checkpoint> reused_cuts;
+    bool exact_full = false;
+    {
+        std::lock_guard<std::mutex> lk(prefix_cache_->mtx);
+        std::size_t best_byte = 0;
+        for (std::size_t i = 0; i < PrefixCache::kSlots; ++i) {
+            const auto& e = prefix_cache_->entries[i];
+            if (e.text.empty() || e.h4k != h4k) continue;
+            if (std::memcmp(e.text.data(), s, PrefixCache::kMinBytes) != 0) continue;
+            const std::size_t cmp_n = std::min(e.text.size(), n);
+            const std::size_t lcp = PrefixCache::kMinBytes +
+                longest_common_prefix(reinterpret_cast<const std::uint8_t*>(e.text.data()) + PrefixCache::kMinBytes,
+                                      s + PrefixCache::kMinBytes, cmp_n - PrefixCache::kMinBytes);
+            if (lcp == n && e.text.size() == n) {
+                out.insert(out.end(), e.ids.begin(), e.ids.end());
+                prefix_cache_->entries[i].stamp = ++prefix_cache_->clock;
+                exact_full = true;
+                break;
+            }
+            // Find deepest exact invariant cut strictly inside lcp that is also an exact cut in s.
+            for (std::size_t k = e.cuts.size(); k-- > 0;) {
+                const std::size_t cb = e.cuts[k].byte_off;
+                if (cb <= lcp && cb > best_byte && is_exact_cut(s, cb, n)) {
+                    best_byte = cb;
+                    hit_slot = i;
+                    break;
+                }
+            }
+        }
+        if (!exact_full && best_byte > 0 && hit_slot < PrefixCache::kSlots) {
+            auto& e = prefix_cache_->entries[hit_slot];
+            e.stamp = ++prefix_cache_->clock;
+            for (const auto& ck : e.cuts) {
+                if (ck.byte_off <= best_byte) {
+                    reused_cuts.push_back(ck);
+                    if (ck.byte_off == best_byte) {
+                        reused.assign(e.ids.begin(), e.ids.begin() + static_cast<std::ptrdiff_t>(ck.tok_off));
+                        hit_byte = best_byte;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (exact_full) return;
+
+    const std::size_t before = out.size();
+    if (hit_byte > 0) {
+        out.insert(out.end(), reused.begin(), reused.end());
+    }
+
+    // Encode suffix [hit_byte, n) while recording exact invariant checkpoints for future turns.
+    const std::size_t rem = n - hit_byte;
+    std::vector<ChunkSpan> chunks;
+    const std::size_t target = std::max<std::size_t>(16384, rem / std::max<std::size_t>(1, tok_pool().concurrency() * 2));
+    build_exact_chunks(s + hit_byte, rem, target, chunks);
+
+    std::vector<PrefixCache::Checkpoint> new_cuts = std::move(reused_cuts);
+    if (chunks.size() <= 1 || rem < 196608) {
+        std::size_t tok_acc = out.size() - before;
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const std::size_t c_before = out.size();
+            encode_valid_serial(s + hit_byte + chunks[i].start, chunks[i].len, out);
+            tok_acc += out.size() - c_before;
+            const std::size_t end_byte = hit_byte + chunks[i].start + chunks[i].len;
+            if (end_byte < n && is_exact_cut(s, end_byte, n)) {
+                new_cuts.push_back({end_byte, tok_acc});
+            }
+        }
+    } else {
+        std::vector<std::vector<TokenId>> partial(chunks.size());
+        struct Ctx {
+            const Tokenizer* tok;
+            const std::uint8_t* base;
+            const std::vector<ChunkSpan>* chunks;
+            std::vector<std::vector<TokenId>>* partial;
+        } ctx{this, s + hit_byte, &chunks, &partial};
+
+        tok_pool().run(
+            chunks.size(),
+            [](const void* p, std::size_t idx) {
+                const auto* c = static_cast<const Ctx*>(p);
+                const ChunkSpan sp = (*c->chunks)[idx];
+                auto& dst = (*c->partial)[idx];
+                dst.reserve(sp.len / 3 + 16);
+                c->tok->encode_valid_serial(c->base + sp.start, sp.len, dst);
+            },
+            &ctx);
+
+        std::size_t add = 0;
+        for (const auto& v : partial) add += v.size();
+        out.reserve(out.size() + add);
+        std::size_t tok_acc = out.size() - before;
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            out.insert(out.end(), partial[i].begin(), partial[i].end());
+            tok_acc += partial[i].size();
+            const std::size_t end_byte = hit_byte + chunks[i].start + chunks[i].len;
+            if (end_byte < n && is_exact_cut(s, end_byte, n)) {
+                new_cuts.push_back({end_byte, tok_acc});
+            }
+        }
+    }
+
+    // Store/update in LRU slot (overwrite hit_slot if extending an existing prefix, else evict oldest).
+    {
+        std::lock_guard<std::mutex> lk(prefix_cache_->mtx);
+        std::size_t dst_slot = hit_slot;
+        if (dst_slot >= PrefixCache::kSlots) {
+            dst_slot = 0;
+            std::uint64_t best_stamp = prefix_cache_->entries[0].stamp;
+            for (std::size_t i = 1; i < PrefixCache::kSlots; ++i) {
+                if (prefix_cache_->entries[i].stamp < best_stamp) {
+                    best_stamp = prefix_cache_->entries[i].stamp;
+                    dst_slot = i;
+                }
+            }
+        }
+        auto& e = prefix_cache_->entries[dst_slot];
+        e.h4k = h4k;
+        e.stamp = ++prefix_cache_->clock;
+        e.text.assign(reinterpret_cast<const char*>(s), n);
+        e.ids.assign(out.begin() + static_cast<std::ptrdiff_t>(before), out.end());
+        e.cuts = std::move(new_cuts);
     }
 }
 
@@ -89,7 +470,7 @@ void Tokenizer::encode_piece(const std::uint8_t* p, std::size_t n, std::vector<T
     }
     if (!t_cache) t_cache = std::make_unique<CacheEntry[]>(kCacheEntries);
     CacheEntry& e = t_cache[(h >> 17) & (kCacheEntries - 1)];
-    if (e.hash == h && e.len == n && std::memcmp(e.bytes, p, n) == 0) {
+    if (e.owner == this && e.hash == h && e.len == n && std::memcmp(e.bytes, p, n) == 0) {
         out.insert(out.end(), e.ids, e.ids + e.count);
         return;
     }
@@ -97,6 +478,7 @@ void Tokenizer::encode_piece(const std::uint8_t* p, std::size_t n, std::vector<T
     merge_short(p, n, out);
     const std::size_t count = out.size() - before;
     if (count <= kCacheIds) {
+        e.owner = this;
         e.hash = h;
         e.len = static_cast<std::uint8_t>(n);
         e.count = static_cast<std::uint8_t>(count);

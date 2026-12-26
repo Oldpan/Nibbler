@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace fp4::text::detail {
 
@@ -61,6 +64,48 @@ inline bool letter_or_mark(Class k) { return k == kLetter || k == kMark; }
 
 // End of the maximal run of characters of class a or b starting at p.
 inline std::size_t run_end(const std::uint8_t* s, std::size_t p, std::size_t n, Class a, Class b) {
+#if defined(__aarch64__)
+    // Fast scalar peel for short pieces (mean piece is ~3.5 bytes); engage 16-byte NEON on long ASCII runs.
+    int streak = 0;
+    while (p < n) {
+        const std::uint8_t c = s[p];
+        if (c < 0x80) {
+            const Class k = kAscii.cls[c];
+            if (k != a && k != b) return p;
+            ++p;
+            if (++streak == 8 && p + 16 <= n) {
+                if (a == kLetter && b == kMark) {
+                    const uint8x16_t v20 = vdupq_n_u8(0x20), va = vdupq_n_u8('a'), vz = vdupq_n_u8('z');
+                    while (p + 16 <= n) {
+                        const uint8x16_t lo = vorrq_u8(vld1q_u8(s + p), v20);
+                        if (vminvq_u8(vandq_u8(vcgeq_u8(lo, va), vcleq_u8(lo, vz))) != 0xFF) break;
+                        p += 16;
+                    }
+                } else if (a == kOther && b == kOther) {
+                    const uint8x16_t v20 = vdupq_n_u8(0x20), va = vdupq_n_u8('a'), vz = vdupq_n_u8('z');
+                    const uint8x16_t v0 = vdupq_n_u8('0'), v9 = vdupq_n_u8('9'), vsp = vdupq_n_u8(' ');
+                    const uint8x16_t v09 = vdupq_n_u8(0x09), v0d = vdupq_n_u8(0x0D), v80 = vdupq_n_u8(0x80);
+                    while (p + 16 <= n) {
+                        const uint8x16_t v = vld1q_u8(s + p);
+                        const uint8x16_t lo = vorrq_u8(v, v20);
+                        const uint8x16_t is_alpha = vandq_u8(vcgeq_u8(lo, va), vcleq_u8(lo, vz));
+                        const uint8x16_t is_digit = vandq_u8(vcgeq_u8(v, v0), vcleq_u8(v, v9));
+                        const uint8x16_t is_space = vorrq_u8(vceqq_u8(v, vsp), vandq_u8(vcgeq_u8(v, v09), vcleq_u8(v, v0d)));
+                        if (vmaxvq_u8(vorrq_u8(vorrq_u8(is_alpha, is_digit), vorrq_u8(is_space, vcgeq_u8(v, v80)))) != 0) break;
+                        p += 16;
+                    }
+                }
+            }
+        } else {
+            const Char ch = decode(s + p);
+            const Class k = class_of(ch.cp);
+            if (k != a && k != b) return p;
+            p += ch.len;
+            streak = 0;
+        }
+    }
+    return p;
+#else
     while (p < n) {
         const std::uint8_t c = s[p];
         if (c < 0x80) {
@@ -75,6 +120,7 @@ inline std::size_t run_end(const std::uint8_t* s, std::size_t p, std::size_t n, 
         }
     }
     return p;
+#endif
 }
 
 // The lower-case contraction letter a character stands for under the pattern's (?i), or 0. U+017F (long s) folds to s.

@@ -9,6 +9,11 @@
 
 #include <type_traits>
 
+#ifdef FP4_TEST_VMM
+extern CUresult CUDAAPI test_unmap(CUdeviceptr, size_t);
+extern CUresult CUDAAPI test_release(CUmemGenericAllocationHandle);
+#endif
+
 namespace fp4::gpu {
 
 namespace {
@@ -40,6 +45,10 @@ const Driver& driver() {
                get("cuMemSetAccess", v.access) && get("cuMemGetAllocationGranularity", v.gran) &&
                get("cuMemUnmap", v.unmap) && get("cuMemRelease", v.release) && get("cuMemAddressFree", v.addr_free) &&
                get("cuDeviceGetAttribute", v.attr);
+#ifdef FP4_TEST_VMM
+        v.unmap = test_unmap;
+        v.release = test_release;
+#endif
         return v;
     }();
     return d;
@@ -84,7 +93,7 @@ Result<std::unique_ptr<VirtualRange>> VirtualRange::reserve(size_t bytes, size_t
     std::unique_ptr<VirtualRange> v(new VirtualRange());
     v->base_ = reinterpret_cast<uint8_t*>(va);
     v->chunk_ = chunk;
-    v->handles_.assign(n, 0);
+    v->handles_.resize(n);
     return v;
 }
 
@@ -96,40 +105,46 @@ VirtualRange::~VirtualRange() {
 
 Result<void> VirtualRange::map(size_t c) {
     if (c >= handles_.size()) return fail("chunk {} of {}", c, handles_.size());
-    if (handles_[c]) return {};
+    Chunk& h = handles_[c];
+    if (h.ready) return {};
+    if (h.handle) FP4_TRY(unmap(c));   // retry incomplete cleanup before reusing this address
     const Driver& d = driver();
     const CUmemAllocationProp prop = device_prop();
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_) + c * chunk_;
-    CUmemGenericAllocationHandle h = 0;
-    if (CUresult r = d.create(&h, chunk_, &prop, 0); r != CUDA_SUCCESS) return drv_fail("cuMemCreate", r);
-    if (CUresult r = d.map(va, chunk_, 0, h, 0); r != CUDA_SUCCESS) {
-        (void)d.release(h);
+    CUmemGenericAllocationHandle handle = 0;
+    if (CUresult r = d.create(&handle, chunk_, &prop, 0); r != CUDA_SUCCESS) return drv_fail("cuMemCreate", r);
+    h.handle = handle;
+    ++held_;
+    note_held(static_cast<int64_t>(chunk_), 0);
+    if (CUresult r = d.map(va, chunk_, 0, handle, 0); r != CUDA_SUCCESS) {
+        (void)unmap(c);
         return drv_fail("cuMemMap", r);
     }
+    h.bound = true;
     CUmemAccessDesc a{};
     a.location = prop.location;
     a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (CUresult r = d.access(va, chunk_, &a, 1); r != CUDA_SUCCESS) {
-        (void)d.unmap(va, chunk_);
-        (void)d.release(h);
+        (void)unmap(c);
         return drv_fail("cuMemSetAccess", r);
     }
-    handles_[c] = h;
-    ++mapped_;
-    note_held(static_cast<int64_t>(chunk_), 0);   // GET /health's "memory" counts the mapped chunks (gpu.h held)
+    h.ready = true;
     return {};
 }
 
 Result<void> VirtualRange::unmap(size_t c) {
-    if (c >= handles_.size() || !handles_[c]) return {};
+    if (c >= handles_.size() || !handles_[c].handle) return {};
+    Chunk& h = handles_[c];
     const Driver& d = driver();
-    const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_) + c * chunk_;
-    if (CUresult r = d.unmap(va, chunk_); r != CUDA_SUCCESS) return drv_fail("cuMemUnmap", r);
-    const CUresult r = d.release(handles_[c]);   // the memory goes once it is unmapped and released
-    handles_[c] = 0;
-    --mapped_;
+    if (h.bound) {
+        const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_) + c * chunk_;
+        if (CUresult r = d.unmap(va, chunk_); r != CUDA_SUCCESS) return drv_fail("cuMemUnmap", r);
+        h.ready = h.bound = false;
+    }
+    if (CUresult r = d.release(h.handle); r != CUDA_SUCCESS) return drv_fail("cuMemRelease", r);
+    h.handle = 0;
+    --held_;
     note_held(-static_cast<int64_t>(chunk_), 0);
-    if (r != CUDA_SUCCESS) return drv_fail("cuMemRelease", r);
     return {};
 }
 

@@ -125,3 +125,8 @@ target_compile_definitions(engine_kvvmm_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOUR
 add_executable(engine_repeat_tests repeat_tests.cpp ../forward/common.h)
 target_link_libraries(engine_repeat_tests PRIVATE fp4_engine fp4_json fp4_text)
 target_compile_definitions(engine_repeat_tests PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# Only this test's driver table injects failures. The shipped library uses the runtime's entry points.
+add_executable(engine_vmm_fault_tests vmm_fault_tests.cpp ../../src/gpu/vmm.cpp)
+target_compile_definitions(engine_vmm_fault_tests PRIVATE FP4_TEST_VMM)
+target_link_libraries(engine_vmm_fault_tests PRIVATE fp4_gpu CUDA::cuda_driver)

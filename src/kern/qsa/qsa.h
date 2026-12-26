@@ -175,6 +175,8 @@ struct Layer {
     // u is then not the bits of forward() / attend for the same row: prompt chunks only, by design. Ignored by every
     // other kernel and with BF16 pages.
     bool a16 = false;
+    // Test-only candidate-list copy in pick_kernel (false in production to avoid wasted DRAM stores).
+    bool keep_cand_list = false;
     // Gate emulation of kv8 (tests/gate): BF16 pages whose K, V values prep rounds to the kv8 values (int8 codes times
     // a power-of-two scale per kvq values, kvq in {8, 16, 32, 64, 128, 256}); 0 = off. With kvq = kKv8Group the cells
     // hold exactly the bf16 values kv8 decodes to.

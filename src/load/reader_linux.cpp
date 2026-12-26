@@ -208,8 +208,8 @@ ReadQueue::~ReadQueue() {
     s.work.notify_all();
     for (std::thread& t : s.threads) t.join();   // a pread under way cannot be called back: it ends first
     for (size_t i = 0; i < s.file_count; ++i) {
-        // What read-ahead left of a file read through the cache goes too.
-        if (!s.files[i].direct.load(std::memory_order_relaxed)) ::posix_fadvise(s.files[i].fd, 0, 0, POSIX_FADV_DONTNEED);
+        // Evict clean page-cache pages for every loaded shard (including any pre-existing OS cache on O_DIRECT files).
+        (void)::posix_fadvise(s.files[i].fd, 0, 0, POSIX_FADV_DONTNEED);
         ::close(s.files[i].fd);
     }
 }

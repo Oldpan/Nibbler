@@ -446,6 +446,7 @@ bool Tokenizer::load(std::string_view model_dir, std::string* error) {
     max_len_ = max_len;
     special_min_ = smin;
     special_max_ = smax;
+    prefix_cache_ = make_prefix_cache();
     for (int b = 0; b < 256; ++b) {
         const auto byte = static_cast<std::uint8_t>(b);
         byte_rank_[b] = lookup(&byte, 1);

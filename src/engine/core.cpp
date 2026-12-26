@@ -916,10 +916,12 @@ struct Core::Impl {
     Result<void> job_run(int parts, int* read, bool* finished);
     Result<void> do_snapshot_save(int s, int e);
     Result<void> do_snapshot_save_staged(int s, int e);
-    Result<void> snap_copy(int s, int e, const float* gdn_src, const float* tail_src);
+    Result<void> save_ple(int s, uint8_t* dst, int pos);
     Result<bool> do_end_save_begin(int s, int e);
     Result<bool> do_end_save_finish(int s);
     Result<void> end_save_ring(int s);
+    static constexpr int kPleSnapRows = 9;   // PLE only reads history [pos - 9, pos)
+    Result<void> snap_copy(int s, int e, const float* gdn_src, const float* tail_src, int pos);
     Result<void> do_resume(int s, int e, std::span<const int32_t> history, std::span<const int> pages, bool adopt);
     // Waits up to `timeout_ms` for the graph's done word: a round takes milliseconds, so 5 s means a hang; a prompt
     // chunk deep in a long read takes seconds (its selection scans every group before it; the app's 1M read of
@@ -928,7 +930,7 @@ struct Core::Impl {
     Result<int> fill(std::span<const WindowIn> in, Mode mode);
     void collect(std::span<const WindowIn> in, Mode mode, std::span<WindowOut> out);
     Result<void> run_window(std::span<const WindowIn> in, Mode mode, std::span<WindowOut> out, const gpu::Graph* g);
-    Result<void> do_reset(int s);
+    Result<void> do_reset(int s, bool clear_gpu = true);
     Result<void> do_profile(int s, int reps, Profile* out, std::span<const int32_t> window);
     Result<void> do_fingerprint(int s, Fingerprint* out);
     void read_row(int row, StepResult* out) const;
@@ -1706,7 +1708,7 @@ void Core::Impl::snap_layout() {
     snap_off_tail = o;
     o += al(qsa::kTailFloats * 4);
     snap_off_ple = o;
-    o += al(static_cast<size_t>(ring_rows) * kW * 4);
+    o += al(static_cast<size_t>(kPleSnapRows) * kW * 4);
     snap_off_dkv = o;
     if (drafter) o += al(kern::kDraftRingKvBytes);
     snap_off_dtag = o;
@@ -4885,7 +4887,7 @@ Result<void> Core::Impl::do_snapshot_save(int s, int e) {
     FP4_TRY(flush(s));
     const SlotState& st = slot[s];
     FP4_TRY(snap_copy(s, e, gdn_state + static_cast<size_t>(s) * 30 * gfl,
-                      tail + static_cast<size_t>(s) * qsa::kTailFloats));
+                      tail + static_cast<size_t>(s) * qsa::kTailFloats, st.pos));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, st.pos, st.prev1, st.prev2, st.delta, st.media_end};
     return {};
 }
@@ -4899,8 +4901,8 @@ Result<void> Core::Impl::do_snapshot_save_staged(int s, int e) {
     if (e < 0 || e >= opt.snapshots) return fail("snapshot entry {} out of range", e);
     if (!staged.valid || staged.slot != s || slot[s].pos != staged.end || job.slot >= 0)
         return fail("slot {} has no snapshot taken inside its last read", s);
-    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl));
     const Staged& g = staged;
+    FP4_TRY(snap_copy(s, e, stage_snap, stage_snap + static_cast<size_t>(30) * gfl, g.pos));
     snap_info[static_cast<size_t>(e)] = SnapshotInfo{true, g.pos, g.prev1, g.prev2, g.delta, g.media_end};
     staged.valid = false;
     return {};
@@ -4948,8 +4950,7 @@ Result<bool> Core::Impl::do_end_save_finish(int s) {
     uint8_t* dst = snap_pool + static_cast<size_t>(got.entry) * snap_bytes;
     cudaStream_t cs = stream.get();
     FP4_CUDA(cudaMemcpyAsync(dst, gdn_state + static_cast<size_t>(s) * 30 * gfl, 30 * (gfl * 4), cudaMemcpyDefault, cs));
-    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
-                             static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
+    FP4_TRY(save_ple(s, dst, got.info.pos));
     if (drafter && !got.ring) {
         es.entry = got.entry;   // end_save_ring's target
         FP4_TRY(end_save_ring(s));
@@ -4959,14 +4960,32 @@ Result<bool> Core::Impl::do_end_save_finish(int s) {
     return true;
 }
 
-// One pool entry: the given GDN states and TAIL, the slot's PLE ring and DFlash ring (cells and tags); waits for the copy.
-Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src) {
+// The captured position can precede the current position for both staged and repeat saves.
+// The ring holds the nine rows needed by PLE even after the following window has run.
+Result<void> Core::Impl::save_ple(int s, uint8_t* dst, int pos) {
+    cudaStream_t cs = stream.get();
+    const int nkeep = std::min(pos, kPleSnapRows);
+    if (nkeep > 0) {
+        const int r0 = (pos - nkeep) % ring_rows;
+        const int n1 = std::min(nkeep, ring_rows - r0);
+        const float* rbase = ring + static_cast<size_t>(s) * ring_rows * kW;
+        FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, rbase + static_cast<size_t>(r0) * kW,
+                                 static_cast<size_t>(n1) * kW * 4, cudaMemcpyDefault, cs));
+        if (nkeep > n1)
+            FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple + static_cast<size_t>(n1) * kW * 4, rbase,
+                                     static_cast<size_t>(nkeep - n1) * kW * 4, cudaMemcpyDefault, cs));
+    }
+    return {};
+}
+
+// One pool entry: the given GDN states and TAIL, the slot's 9 live PLE history rows [pos-9, pos) and DFlash ring
+// (cells and tags); waits for the copy.
+Result<void> Core::Impl::snap_copy(int s, int e, const float* gdn_src, const float* tail_src, int pos) {
     cudaStream_t cs = stream.get();
     uint8_t* dst = snap_pool + static_cast<size_t>(e) * snap_bytes;
     FP4_CUDA(cudaMemcpyAsync(dst, gdn_src, 30 * (gfl * 4), cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(dst + snap_off_tail, tail_src, qsa::kTailFloats * 4, cudaMemcpyDefault, cs));
-    FP4_CUDA(cudaMemcpyAsync(dst + snap_off_ple, ring + static_cast<size_t>(s) * ring_rows * kW,
-                             static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
+    FP4_TRY(save_ple(s, dst, pos));
     if (drafter) {
         FP4_CUDA(cudaMemcpyAsync(dst + snap_off_dkv, reinterpret_cast<uint8_t*>(rings.kv) + static_cast<size_t>(s) * kern::kDraftRingKvBytes,
                                  kern::kDraftRingKvBytes, cudaMemcpyDefault, cs));
@@ -4989,7 +5008,7 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
         if (pages[static_cast<size_t>(i)] < 0 || pages[static_cast<size_t>(i)] >= kv_pages ||
             page_ref[static_cast<size_t>(pages[static_cast<size_t>(i)])] <= 0)
             return fail("resume: page {} is not in use", pages[static_cast<size_t>(i)]);
-    FP4_TRY(do_reset(s));
+    FP4_TRY(do_reset(s, /*clear_gpu=*/false));
     extra_add(s, history.subspan(0, static_cast<size_t>(si.pos)));
     SlotState& st = slot[s];
     cudaStream_t cs = stream.get();
@@ -4998,8 +5017,17 @@ Result<void> Core::Impl::do_resume(int s, int e, std::span<const int32_t> histor
                              cudaMemcpyDefault, cs));
     FP4_CUDA(cudaMemcpyAsync(tail + static_cast<size_t>(s) * qsa::kTailFloats, src + snap_off_tail, qsa::kTailFloats * 4,
                              cudaMemcpyDefault, cs));
-    FP4_CUDA(cudaMemcpyAsync(ring + static_cast<size_t>(s) * ring_rows * kW, src + snap_off_ple,
-                             static_cast<size_t>(ring_rows) * kW * 4, cudaMemcpyDefault, cs));
+    const int nkeep = std::min(si.pos, kPleSnapRows);
+    if (nkeep > 0) {
+        const int r0 = (si.pos - nkeep) % ring_rows;
+        const int n1 = std::min(nkeep, ring_rows - r0);
+        float* rbase = ring + static_cast<size_t>(s) * ring_rows * kW;
+        FP4_CUDA(cudaMemcpyAsync(rbase + static_cast<size_t>(r0) * kW, src + snap_off_ple,
+                                 static_cast<size_t>(n1) * kW * 4, cudaMemcpyDefault, cs));
+        if (nkeep > n1)
+            FP4_CUDA(cudaMemcpyAsync(rbase, src + snap_off_ple + static_cast<size_t>(n1) * kW * 4,
+                                     static_cast<size_t>(nkeep - n1) * kW * 4, cudaMemcpyDefault, cs));
+    }
     if (drafter) {
         FP4_CUDA(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(rings.kv) + static_cast<size_t>(s) * kern::kDraftRingKvBytes,
                                  src + snap_off_dkv, kern::kDraftRingKvBytes, cudaMemcpyDefault, cs));
@@ -5142,7 +5170,7 @@ void Core::Impl::read_row(int row, StepResult* out) const {
     std::memcpy(out->top_logprob, h.top_logprob + static_cast<size_t>(row) * kTopK, sizeof out->top_logprob);
 }
 
-Result<void> Core::Impl::do_reset(int s) {
+Result<void> Core::Impl::do_reset(int s, bool clear_gpu) {
     if (s < 0 || s >= opt.slots) return fail("slot {} out of range", s);
     if (job.slot == s) job.slot = -1;   // a read in progress is dropped with the slot's content
     if (staged.slot == s) staged.valid = false;
@@ -5150,9 +5178,11 @@ Result<void> Core::Impl::do_reset(int s) {
     for (int p : st.pages) release_page(p);
     st = SlotState{};
     end_save[static_cast<size_t>(s)] = EndSave{};   // lever 84: a pending save goes with the content
-    FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
-                             stream.get()));
-    if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
+    if (clear_gpu) {
+        FP4_CUDA(cudaMemsetAsync(gdn_state + static_cast<size_t>(s) * 30 * gfl, 0, 30 * (gfl * 4),
+                                 stream.get()));
+        if (drafter) FP4_CUDA(kern::draft_rings_clear(rings, s, stream.get()));
+    }
     if (dmodel.extra) extra_host[static_cast<size_t>(rings.count) * kern::kDraftExtra + s] = 0;
     return {};
 }

@@ -252,7 +252,12 @@ Result<std::unique_ptr<Tower>> Tower::load(const TowerOptions& options, cudaStre
             if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #else
         for (int fd : files)
-            if (fd >= 0) close(fd);
+            if (fd >= 0) {
+#if defined(__linux__)
+                (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                close(fd);
+            }
 #endif
         for (int i = 0; i < 2; ++i) {
             if (done[i]) cudaEventDestroy(done[i]);

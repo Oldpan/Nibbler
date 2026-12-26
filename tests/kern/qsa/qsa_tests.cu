@@ -387,6 +387,7 @@ struct Gpu {
         qsa::Layer L{};
         L.layer = l;
         L.budget = budget;
+        L.keep_cand_list = true;
         const LayerData& D = data_of(l);
         L.w = {D.d_norm[0], D.d_norm[1], D.d_norm[2], D.d_norm[3]};
         L.q = proj, L.ld_q = kProj;

@@ -181,6 +181,7 @@ private:
     double slice_ms() const;
     bool read_piece(Running& r, bool alone, std::string* error);
     bool joint_read(bool* done, std::string* error);
+    bool joint_room(const int (*part)[2], int n);
     bool joint_window(bool* done, std::string* error);
     bool joint_chunk(bool* done, std::string* error);
     bool joinable(int s, int cap) const;

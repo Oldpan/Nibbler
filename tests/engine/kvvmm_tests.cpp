@@ -131,6 +131,34 @@ struct Run {
     bool ok = false;
 };
 
+// Two cold pieces each need a page. With only one left, the leading read must
+// advance alone. Returning the held pages then lets both requests finish.
+bool last_page(engine::Core& core, bool chunks, Checks& ck) {
+    auto held = core.take_pages(core.kv_tokens() / 256 - 1);
+    ck.expect(core.kv_free_pages() == 1, "expected one page before joint admission");
+    engine::Batch batch(core, nullptr, {});
+    int finished = 0;
+    for (int i = 0; i < 2; ++i) {
+        engine::BatchRequest req;
+        req.prompt.assign(chunks ? 96 : 12, 846 + i);
+        req.cfg.prompt_chunks = chunks;
+        req.cfg.max_tokens = 1;
+        req.done = [&](const engine::BatchDone& d) { finished += d.finish != engine::kDoneError; };
+        batch.add(std::move(req));
+    }
+    std::string err;
+    const bool advanced = batch.step(&err);
+    core.release_pages(held);
+    if (!advanced) return std::printf("ERROR: last page: %s\n", err.c_str()), false;
+    ck.expect(core.position(0) > 0 && core.position(1) == 0 && !batch.joint_windows() && !batch.joint_chunks(),
+              "the last page should go to the first read alone");
+    while (batch.busy())
+        if (!batch.step(&err)) return std::printf("ERROR: last page: %s\n", err.c_str()), false;
+    ck.expect(finished == 2, "expected both reads to finish after returning pages");
+    std::printf("  last page (%s): %d requests completed\n", chunks ? "chunk" : "window", finished);
+    return true;
+}
+
 // The five requests. on_demand: the memory checks of part 1 too.
 Run run_all(const text::Tokenizer& tok, bool on_demand, Checks& ck) {
     Run run;
@@ -205,6 +233,9 @@ Run run_all(const text::Tokenizer& tok, bool on_demand, Checks& ck) {
     std::printf("  %-34s prompt %5d, cached %5d, %2zu tokens; pool memory %.3f -> %.3f GiB\n", "E = C again (cold)",
                 run.o[4].done.prompt_tokens, run.o[4].done.cached, run.o[4].tokens.size(), before, core->kv_mapped_gib());
     if (on_demand) ck.expect(core->kv_mapped_gib() > before, "E: no memory was mapped anew after kv_trim");
+    cache.make_room(1 << 30);
+    ck.expect(core->joint_rows() > 0, "no joint chunks captured");
+    if (!last_page(*core, true, ck) || !last_page(*core, false, ck)) return run;
     run.ok = true;
     return run;
 }

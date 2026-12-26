@@ -1362,10 +1362,17 @@ __global__ void __launch_bounds__(32 * kDraftScreenK) rescore_kernel(const uint1
     acc = warp_sum(acc);
     if (lane == 0) v[j] = acc, ids[j] = id;
     __syncthreads();
-    if (lane == 0) {
+    if (j == 0) {
+        const float vj = v[lane];
+        const int idj = ids[lane];
         int rank = 0;
-        for (int k = 0; k < kDraftScreenK; ++k) rank += v[k] > acc || (v[k] == acc && ids[k] < id);
-        if (rank < kDraftCand) tid[row * kDraftCand + rank] = id, tval[row * kDraftCand + rank] = acc;
+#pragma unroll
+        for (int k = 0; k < kDraftScreenK; ++k) {
+            const float vk = __shfl_sync(0xffffffffu, vj, k);
+            const int ik = __shfl_sync(0xffffffffu, idj, k);
+            rank += vk > vj || (vk == vj && ik < idj);
+        }
+        if (rank < kDraftCand) tid[row * kDraftCand + rank] = idj, tval[row * kDraftCand + rank] = vj;
     }
 }
 
@@ -1380,9 +1387,10 @@ __global__ void __launch_bounds__(kDraftScreenK) rank_kernel(const int* sid, con
     const int id = sid[row * kDraftScreenK + j];
     const float acc = z[row * kDraftScreenK + j];
     int rank = 0;
+#pragma unroll
     for (int k = 0; k < kDraftScreenK; ++k) {
-        const float vk = z[row * kDraftScreenK + k];
-        const int ik = sid[row * kDraftScreenK + k];
+        const float vk = __shfl_sync(0xffffffffu, acc, k);
+        const int ik = __shfl_sync(0xffffffffu, id, k);
         rank += vk > acc || (vk == acc && ik < id);
     }
     if (rank < kDraftCand) tid[row * kDraftCand + rank] = id, tval[row * kDraftCand + rank] = acc;
@@ -1768,7 +1776,12 @@ __global__ void __launch_bounds__(kHotThreads) hot_pick_kernel(const float* z, i
         const uint32_t kt = sh.lk[t];
         const int it = sh.li[t];
         int rank = 0;
-        for (int q = 0; q < kDraftScreenK; ++q) rank += sh.lk[q] > kt || (sh.lk[q] == kt && sh.li[q] < it);
+#pragma unroll
+        for (int q = 0; q < kDraftScreenK; ++q) {
+            const uint32_t kq = __shfl_sync(0xffffffffu, kt, q);
+            const int iq = __shfl_sync(0xffffffffu, it, q);
+            rank += kq > kt || (kq == kt && iq < it);
+        }
         sid[row * kDraftScreenK + rank] = it >= T ? xid[size_t(row) * kDraftExtra + it - T] : hot ? hot[it] : it;
     }
 }

@@ -827,14 +827,46 @@ __global__ void __launch_bounds__(kRankThreads) rank_kernel(int ncap, const int*
         for (int w = 0; w < kRankThreads / 32; ++w) sum += red[w];
         lse = mx + logf(sum);
     }
-    for (int i = c; i < cnt; i += kRankThreads) {
-        int rank = 0;
-        for (int q = 0; q < cnt; ++q) rank += better(zv[q], zi[q], zv[i], zi[i]);
-        if (rank < K) {
-            const size_t o = size_t(j) * k + rank;
-            out.top_id[o] = zi[i], out.top_logit[o] = zv[i], out.top_logprob[o] = nd == 2 ? zv[i] - lse : lse;
+    if (K == 1 && cnt > 0) {
+        // Exact O(cnt) block argmax with identical (z desc, id asc) tie-break (0 diff vs all-pairs rank).
+        __shared__ float rbest_v[kRankThreads / 32];
+        __shared__ int rbest_i[kRankThreads / 32];
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int i = c; i < cnt; i += kRankThreads) {
+            const float v = zv[i];
+            const int id = zi[i];
+            if (bi == 0x7fffffff || better(v, id, bv, bi)) bv = v, bi = id;
         }
-        if (rank == 0) out.argmax[j] = zi[i], out.max_logit[j] = zv[i], out.lse[j] = lse;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+            if (oi != 0x7fffffff && (bi == 0x7fffffff || better(ov, oi, bv, bi))) bv = ov, bi = oi;
+        }
+        if ((c & 31) == 0) rbest_v[c >> 5] = bv, rbest_i[c >> 5] = bi;
+        __syncthreads();
+        if (c == 0) {
+            float gv = rbest_v[0];
+            int gi = rbest_i[0];
+            for (int w = 1; w < kRankThreads / 32; ++w) {
+                if (rbest_i[w] != 0x7fffffff && (gi == 0x7fffffff || better(rbest_v[w], rbest_i[w], gv, gi)))
+                    gv = rbest_v[w], gi = rbest_i[w];
+            }
+            const size_t o = size_t(j) * k;
+            out.top_id[o] = gi, out.top_logit[o] = gv, out.top_logprob[o] = nd == 2 ? gv - lse : lse;
+            out.argmax[j] = gi, out.max_logit[j] = gv, out.lse[j] = lse;
+        }
+    } else {
+        for (int i = c; i < cnt; i += kRankThreads) {
+            int rank = 0;
+            for (int q = 0; q < cnt; ++q) rank += better(zv[q], zi[q], zv[i], zi[i]);
+            if (rank < K) {
+                const size_t o = size_t(j) * k + rank;
+                out.top_id[o] = zi[i], out.top_logit[o] = zv[i], out.top_logprob[o] = nd == 2 ? zv[i] - lse : lse;
+            }
+            if (rank == 0) out.argmax[j] = zi[i], out.max_logit[j] = zv[i], out.lse[j] = lse;
+        }
     }
     for (int r = min(cnt, K) + c; r < k; r += kRankThreads) {   // ranks past the row's K (cnt >= K, unless masked)
         const size_t o = size_t(j) * k + r;
