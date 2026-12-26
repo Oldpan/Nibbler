@@ -886,7 +886,7 @@ struct SharedGuT : DenseJobs {
     }
 };
 
-template <int FMT>
+template <int FMT, bool Separate = false>
 struct SharedDnT : DenseJobs {
     const uint8_t* w;
     const float* scale;   // as SharedGuT
@@ -909,12 +909,51 @@ struct SharedDnT : DenseJobs {
         if constexpr (FMT == kNVFP4) a = scale2 * a, b = scale2 * b;
         else if (scale) a *= scale[row], b *= scale[row + 8];
         const size_t off = static_cast<size_t>(c) * ldo + row;
+        if constexpr (Separate) {
+            out[off] = a;
+            out[off + 8] = b;
+            return;
+        }
         const float lo = combine_out(lg, wts, y, yf, c, row, a);
         const float hi = combine_out(lg, wts, y, yf, c, row + 8, b);
         if (out_bf16) out_bf16[off] = to_bf16(lo), out_bf16[off + 8] = to_bf16(hi);
         else out[off] = lo, out[off + 8] = hi;
     }
 };
+
+// SharedDnT visits the two halves of each 16-channel tile separately. For large
+// prompts, one vector per lane instead reads an entire 256-byte warp span per rank.
+// Preserve combine_t's initial multiply, seven ordered FMAs and final gate FMA.
+__global__ void combine4_kernel(const __half* __restrict__ y, const float* __restrict__ wt, const float* __restrict__ lg,
+                                const float* __restrict__ s, uint16_t* __restrict__ out, int n, const int* live) {
+    ptx::pdl_trigger();
+    ptx::pdl_wait();
+    constexpr int V = 4;
+    static_assert(kMoeTopK == 8 && kMoeHidden % (256 * V) == 0);
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * V, row = i / kMoeHidden;
+    if (row >= (live ? min(n, *live) : n)) return;
+    const float z = sigmoid(lg[row * kMoeLogitsLd + kMoeExperts]);
+    const auto* r = y + static_cast<size_t>(row) * kMoeTopK * kMoeHidden + i % kMoeHidden;
+    const float4 a = reinterpret_cast<const float4*>(wt)[2 * row];
+    const float4 b = reinterpret_cast<const float4*>(wt)[2 * row + 1];
+    const float w[] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    float v[V];
+#pragma unroll
+    for (int j = 0; j < kMoeTopK; ++j) {
+        const uint2 h = *reinterpret_cast<const uint2*>(r + j * kMoeHidden);
+#pragma unroll
+        for (int d = 0; d < V; ++d) {
+            const uint32_t bits = (d < 2 ? h.x : h.y) >> (16 * (d & 1));
+            const float x = __half2float(__ushort_as_half(static_cast<uint16_t>(bits)));
+            v[d] = j ? __fmaf_rn(w[j], x, v[d]) : w[j] * x;
+        }
+    }
+    const float4 raw = reinterpret_cast<const float4*>(s)[i / V];
+    auto pair = [&](int d, float x, float y) {
+        return (uint32_t)to_bf16(__fmaf_rn(z, x, v[d])) | ((uint32_t)to_bf16(__fmaf_rn(z, y, v[d + 1])) << 16);
+    };
+    reinterpret_cast<uint2*>(out)[i / V] = make_uint2(pair(0, raw.x, raw.y), pair(2, raw.z, raw.w));
+}
 
 // One column tile of one expert: columns n0 .. n0 + kExpBN - 1 of its pairs, which sit at slots base .. base + nend - 1.
 struct ExpertTile {
@@ -1568,13 +1607,28 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
     {
         auto go = [&](auto fmt) {
             constexpr int FMT = decltype(fmt)::value;
-            SharedDnT<FMT> p{};
-            const int grid = dense(p, 128);
-            p.w = FMT == kInt8 ? L.sh_dn8.w : k8x ? u8(dn16) : u8(L.sh_down), p.scale = k8 ? L.sh_dn8.scale : nullptr;
-            p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.out = out, p.ldo = ldo;
-            p.out_bf16 = s.out_bf16;
-            if constexpr (FMT == kNVFP4) p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2;
-            return tilecore::launch<TileCfg<FMT, FMT == kNVFP4 ? 2 : 4>>(p, kMoeInner, grid, st, pdl);
+            auto down = [&](auto separate) {
+                SharedDnT<FMT, decltype(separate)::value> p{};
+                const int grid = dense(p, 128);
+                p.w = FMT == kInt8 ? L.sh_dn8.w : k8x ? u8(dn16) : u8(L.sh_down), p.scale = k8 ? L.sh_dn8.scale : nullptr;
+                p.hs = s.hs, p.lg = s.logits, p.wts = s.w, p.y = s.y, p.yf = L.yfmt, p.ldo = ldo;
+                p.out = separate ? reinterpret_cast<float*>(s.h) : out;
+                p.out_bf16 = s.out_bf16;
+                if constexpr (FMT == kNVFP4) p.w = u8(L.sh_dn4.w), p.s = u8(L.sh_dn4.s), p.scale2 = L.sh_dn4.scale2;
+                return tilecore::launch<TileCfg<FMT, FMT == kNVFP4 ? 2 : 4>>(p, kMoeInner, grid, st, pdl);
+            };
+            // The routed hidden rows are dead after the expert grid. Their storage
+            // holds exactly one unrounded shared result per output channel.
+            static_assert(kMoeTopK * kMoeInner * sizeof(uint16_t) == kMoeHidden * sizeof(float));
+            if (ncap >= 1024 && L.yfmt == kMoeYf16 && s.out_bf16 && ldo == kMoeHidden &&
+                reinterpret_cast<uintptr_t>(s.out_bf16) % alignof(uint2) == 0) {
+                const auto err = down(std::true_type{});
+                if (err != cudaSuccess) return err;
+                return launch(combine4_kernel, ncap * (kMoeHidden / 4 / 256), 256, 0, st, pdl,
+                              reinterpret_cast<const __half*>(s.y), s.w, s.logits, reinterpret_cast<const float*>(s.h),
+                              s.out_bf16, ncap, n_live);
+            }
+            return down(std::false_type{});
         };
         e = w4 ? go(std::integral_constant<int, kNVFP4>{})
                : k8 && !k8x ? go(std::integral_constant<int, kInt8>{}) : go(std::integral_constant<int, kBF16>{});
