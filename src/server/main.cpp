@@ -192,7 +192,7 @@ void usage() {
         "                         speed about the same (2026-12-16). That path's faster forms (16-bit inner streams\n"
         "                         and hyper-connection kernels, the chunked GDN scan, two 4-bit terms per expert\n"
         "                         input, with --kv8 16-bit attention weights) are always on\n"
-        "  --batch-ecap N         lossy decode expert budget (8..256, 0 off). All slot anchors are protected.\n"
+        "  --batch-ecap N         lossy multi-slot decode budget (8..256, 0 off). Protect anchors and forced rows.\n"
         "  --batch-ecap-outer N   protect this many first and last layers (0..20, default 4).\n"
         "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
         "                         N rows (0 off, 64, 128; default 128): with 128 rewrites and edits 8-61 %% faster,\n"

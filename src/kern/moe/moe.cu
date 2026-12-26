@@ -546,7 +546,7 @@ __device__ __noinline__ void cap_rows(const float* lg, int n, int* ids, float* w
 // (cw); thread e (expert) sums its count and takes its job slots by a scan over the experts.
 // The body for a CTA of exactly 256 threads (warp w routes rows w, w + 8, ..; expert e = thread e), for calls of up to
 // R rows (32 or kMoeMidRows): the last router CTA of start_kernel (logits read from L2, route_row CG).
-template <int R>
+template <int R, bool Cap>
 __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, float* wts, MoeJob* jobs, int* njobs,
                                           int* nexp, const int* force, uint8_t* route, int route_ld,
                                           const MoeAnchors* anchors, int budget, float* scratch) {
@@ -579,9 +579,11 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
         }
     }
     __syncthreads();
-    if (anchors && n * kMoeTopK > budget && anchors->bits[0] && !frozen && !force) {
-        cap_rows(lg, n, idx, wts, sidx, route, route_ld, anchors, budget, *reinterpret_cast<CapScratch*>(scratch));
-        __syncthreads();
+    if constexpr (Cap) {
+        if (n * kMoeTopK > budget && anchors->bits[0] && !frozen && !force) {
+            cap_rows(lg, n, idx, wts, sidx, route, route_ld, anchors, budget, *reinterpret_cast<CapScratch*>(scratch));
+            __syncthreads();
+        }
     }
     // pair q = t + 256 h (pair warp q / 32): its expert, the lanes of its warp with the same expert, their count
     bool live[kPer];
@@ -663,7 +665,7 @@ struct StartTopk {
 // SF: the shared stage's format (kSfBf16, kSfK8, kSfNvfp4: MoeLayer::sh_gu4, 4 steps per load). R: the call's most
 // rows (32, or kMoeMidRows with two 32-row slices per tile: pr.sl = ps.sl = 2).
 constexpr int kSfBf16 = 0, kSfK8 = 1, kSfNvfp4 = 2;
-template <int NT, int GR, int GS, int SF, class SP, int R>
+template <int NT, int GR, int GS, int SF, class SP, int R, bool Cap>
 __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, int cr, int cs, int rctas, StartTopk tk) {
     extern __shared__ float sm[];
     if (static_cast<int>(blockIdx.x) >= rctas) {
@@ -682,8 +684,8 @@ __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, in
     if (!last) return;
     __threadfence();
     ptx::pdl_wait();   // (returned already in run: n_live is the previous kernels')
-    topk_body<R>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
-                 tk.force, tk.route, tk.route_ld, tk.anchors, tk.budget, sm);
+    topk_body<R, Cap>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
+                      tk.force, tk.route, tk.route_ld, tk.anchors, tk.budget, sm);
 }
 
 struct Shape {
@@ -769,12 +771,15 @@ cudaError_t start(const RouterP& pr, const SP& ps, int cr, int cs, int ncap, con
     if (tk.anchors) smem = std::max(smem, sizeof(CapScratch));
     auto go = [&](auto nt_c, auto gr_c, auto gs_c) {
         constexpr int NT = decltype(nt_c)::value, GR = decltype(gr_c)::value, GS = decltype(gs_c)::value;
+        // A runtime guard inside the kernel makes even uncapped routing spill to local memory.
+        auto rows = [&]<int R>() {
+            auto kernel = tk.anchors ? start_kernel<NT, GR, GS, SF, SP, R, true>
+                                     : start_kernel<NT, GR, GS, SF, SP, R, false>;
+            return launch(kernel, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr, cs, rctas, tk);
+        };
         if constexpr (NT == 4)
-            if (ncap > kMoeMaxRows)
-                return launch(start_kernel<NT, GR, GS, SF, SP, kMoeMidRows>, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr,
-                              cs, rctas, tk);
-        return launch(start_kernel<NT, GR, GS, SF, SP, kMoeMaxRows>, rctas + sctas, 256, smem, st, pdl, pr, ps, K, cr, cs,
-                      rctas, tk);
+            if (ncap > kMoeMaxRows) return rows.template operator()<kMoeMidRows>();
+        return rows.template operator()<kMoeMaxRows>();
     };
     using I1 = std::integral_constant<int, 1>;
     using I2 = std::integral_constant<int, 2>;

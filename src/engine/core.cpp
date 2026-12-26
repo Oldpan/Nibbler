@@ -753,6 +753,12 @@ struct Core::Impl {
     // the drafter block for 1, up to 4 and up to 8 slots; per chunk bucket the prompt chunk, whole and in parts; the
     // ring commit after a chunked prompt (1 .. 64 calls)
     gpu::Graph g_body[kBucketCount], g_full[kBucketCount], g_draft[kBucketCount], g_debug;
+    // A cleared anchor mask alone still replays the capped kernel. Capture uncapped single-slot
+    // rounds only for buckets where a multi-slot round can exceed the budget (zero or one drafter).
+    gpu::Graph g_single[kBucketCount + kWideBucketCount][2];
+    bool can_cap(int rows) const {
+        return opt.batch_ecap && opt.slots > 1 && rows * kern::kMoeTopK > opt.batch_ecap;
+    }
     gpu::Graph g_dtier[kDraftTiers][kBucketCount];   // tiers 1..: the drafter block for 2..4, 5..8, 9..16 slots
     int draft_tiers = 1;                      // tiers built (the slots and multi_draft decide)
     gpu::Graph g_chunk[kChunkBucketCount], g_ring[kRingGraphs];
@@ -897,7 +903,7 @@ struct Core::Impl {
     Result<void> do_score(int s, std::span<const int32_t> tokens, std::span<const int32_t> gather,
                           std::span<const uint8_t> force, ScoreRows* out, const MediaPlan* media = nullptr);
     Result<void> describe_layers();
-    Result<void> record(int rows, bool full, bool debug, unsigned families, int draft_slots = 0);
+    Result<void> record(int rows, bool full, bool debug, unsigned families, int draft_slots = 0, bool single = false);
     // joint (lever 21): the chunk's rows may be the pieces of several sequences (ChunkControl's slot tables, up to
     // joint_slots), read whole; see README "Joint prompt chunks"
     Result<void> record_chunk(int rows, int l0 = 0, int l1 = kLayers, bool score = false, bool nv4 = false, bool joint = false);
@@ -1164,7 +1170,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         opt.batch_ecap_outer < 0 || opt.batch_ecap_outer > kLayers / 2)
         return fail("invalid batch expert budget {} or outer layer count {}", opt.batch_ecap, opt.batch_ecap_outer);
     if (opt.batch_ecap)
-        std::fprintf(stderr, "batch-ecap: lossy decode budget %d, outer %d, preserve all slot anchors\n",
+        std::fprintf(stderr, "batch-ecap: lossy multi-slot decode budget %d, outer %d, preserve slot anchors and forced rows\n",
                      opt.batch_ecap, opt.batch_ecap_outer);
     // Ultra mode (README "Ultra mode")
     if (opt.ultra_accept_k < 0 || opt.ultra_accept_k > kTopK ||
@@ -1308,6 +1314,10 @@ double Core::Impl::graph_estimate() const {
     for (int b = 0; wide && b < kWideBucketCount && kWideBuckets[b] <= wide; ++b) add(kRound * (drafter ? 2 : 1), drafter ? 2 : 1);
     for (int b = 0; multi_wide && b < kWideBucketCount && kWideBuckets[b] <= wide; ++b)   // several slots' drafter tiers
         for (int t = 1; t < draft_tiers + (multi_two ? 1 : 0); ++t) add(kRound);
+    for (int b = 0; b < kBucketCount + kWideBucketCount; ++b) {
+        const int rows = b < kBucketCount ? kBuckets[b] : kWideBuckets[b - kBucketCount];
+        if (rows <= rows_max && can_cap(rows)) add(kRound * (drafter ? 2 : 1), drafter ? 2 : 1);
+    }
     auto add_chunk = [&](int b) {
         add(chunk_nodes(kChunkBuckets[b]));
         if (part_n[b] > 0) add(1.05 * chunk_nodes(kChunkBuckets[b]), part_n[b]);
@@ -1528,6 +1538,16 @@ Result<void> Core::Impl::init() {
                 g_wide2[b] = std::move(*g2);
                 nodes_draft += g_wide2[b].nodes();
             }
+        }
+    }
+    for (int b = 0; b < kBucketCount + kWideBucketCount; ++b) {
+        const int rows = b < kBucketCount ? kBuckets[b] : kWideBuckets[b - kBucketCount];
+        if (rows > rows_max || !can_cap(rows)) continue;
+        for (int nd = 0; nd <= (drafter ? 1 : 0); ++nd) {
+            auto g = gpu::Graph::capture(stream.get(), [&] { return record(rows, true, false, kAll, nd, true); });
+            if (!g) return graph_fail(std::format("capturing the {}-row single-slot round", rows), g.error());
+            (nd ? nodes_draft : nodes_full) += g->nodes();
+            g_single[b][nd] = std::move(*g);
         }
     }
     for (int b = 0; b < chunk_graphs; ++b) {
@@ -3449,7 +3469,7 @@ Result<void> Core::Impl::convert_stage2() {
 // in place, no head). debug: the 1-row ref_match pass with taps and forced routing (no accept, no drafter).
 // families: profile. With the drafter: the taps of layers 20, 24, .., 36 and the ring commit of the window's rows
 // (kept rows only, by ring_end from the accept); draft_slots: then the DFlash 2 block for the window's first slots (1, 4, 8).
-Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, int draft_slots) {
+Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, int draft_slots, bool single) {
     cudaStream_t s = stream.get();
     const int* nlive = &ctl_gpu->nrows;
     const bool with_drafter = drafter && !debug && (fam & kDraft);
@@ -3619,7 +3639,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
             if (debug) M.force = force_dev + 8 * l;
-            if (full && !debug && opt.batch_ecap) {
+            if (full && !debug && !single && can_cap(rows)) {
                 M.batch_ecap = kern::moe_layer_budget(l, kLayers, opt.batch_ecap_outer, opt.batch_ecap);
                 if (M.batch_ecap) M.anchors = &ctl_gpu->anchors;
             }
@@ -4337,9 +4357,11 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
         const int W = static_cast<int>(wi.tokens.size());
         const int NL = static_cast<int>(wi.leaves.size());
         if (W < 1 || n + W + NL > cap) return fail("a window holds 1..{} rows", cap);
-        if (opt.batch_ecap && mode == Mode::decode) {
+        if (opt.batch_ecap && mode == Mode::decode && in.size() > 1) {
             static_assert(kMaxWide <= 128);
-            c.anchors.bits[n >> 5] |= 1u << (n & 31);
+            // ThinkControl commits every forced token, just like each slot's first row.
+            const int anchors = wi.force_keep >= 0 ? W : 1;
+            for (int r = n; r < n + anchors; ++r) c.anchors.bits[r >> 5] |= 1u << (r & 31);
             std::fill_n(c.anchors.width + n, W + NL, static_cast<uint8_t>(W + NL));
         }
         if (NL > 0) {   // the draft tree: leaves beside row 1 (README "Draft tree")
@@ -4551,6 +4573,10 @@ Result<void> Core::Impl::run_window(std::span<const WindowIn> in, Mode mode, std
     if (!n) return std::unexpected(n.error());
     if (mode == Mode::prompt)
         for (const WindowIn& wi : in) extra_add(wi.slot, wi.tokens);
+    if (!g && opt.batch_ecap && mode == Mode::decode && in.size() == 1) {
+        const int b = *n <= kMaxWindow ? bucket_index(*n) : kBucketCount + (*n > kWideBuckets[0]);
+        if (g_single[b][ctl->ds_n].nodes()) g = &g_single[b][ctl->ds_n];
+    }
     if (*n > kMaxWindow) {   // a many-row window (fill checked it: a decode window, n <= rows_max)
         const int wb = *n <= kWideBuckets[0] ? 0 : 1;
         if (!g) {
@@ -6045,7 +6071,7 @@ std::string Core::cache_fingerprint() const {
                      m.fp4_dense, m.fp4_moe, m.gdn_ba_fp8, m.fp4_bf16, m.fp4_cy_bf16);
     // Accepted draft rows can be persisted with the conversation. Isolate
     // lossy states by both knobs and preserve existing exact-cache keys.
-    if (m.opt.batch_ecap) s += std::format("; batch-ecap-v1 {} outer {}", m.opt.batch_ecap, m.opt.batch_ecap_outer);
+    if (m.opt.batch_ecap) s += std::format("; batch-ecap-v2 {} outer {}", m.opt.batch_ecap, m.opt.batch_ecap_outer);
     s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
                      m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
                      m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);
