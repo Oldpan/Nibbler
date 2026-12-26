@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -191,6 +192,8 @@ void usage() {
         "                         speed about the same (2026-12-16). That path's faster forms (16-bit inner streams\n"
         "                         and hyper-connection kernels, the chunked GDN scan, two 4-bit terms per expert\n"
         "                         input, with --kv8 16-bit attention weights) are always on\n"
+        "  --batch-ecap N         lossy decode expert budget (8..256, 0 off). All slot anchors are protected.\n"
+        "  --batch-ecap-outer N   protect this many first and last layers (0..20, default 4).\n"
         "  --copy-wide N          after a confirmed copy from the prompt, a round of one request may verify up to\n"
         "                         N rows (0 off, 64, 128; default 128): with 128 rewrites and edits 8-61 %% faster,\n"
         "                         new code, tests and thinking unchanged (2026-12-17); greedy output the same,\n"
@@ -314,6 +317,7 @@ int main(int argc, char** argv) {
     int kv8 = -1;           // --kv8, --no-kv8
     bool no_w4 = false;     // --no-w4
     // The on/off options below: 1 the flag, 0 its --no- form, -1 the server's default (engine.cpp core_options)
+    int batch_ecap = 0, batch_ecap_outer = 4;
     int copy_wide = -1;         // --copy-wide: -1 = the server's default (128; 0 with --tables-gpu)
     double host_cache_gib = 0;  // --host-cache-gib: 0 = off, the default
     int qsa_key16 = -1;         // --qsa-key16, --no-qsa-key16
@@ -366,6 +370,17 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
         else if (a == "--kv8") kv8 = 1;
         else if (a == "--no-kv8") kv8 = 0;
+        else if ((a == "--batch-ecap" || a == "--batch-ecap-outer") && has) {
+            const bool outer = a == "--batch-ecap-outer";
+            const std::string v = next();
+            int& dest = outer ? batch_ecap_outer : batch_ecap;
+            const auto result = std::from_chars(v.data(), v.data() + v.size(), dest);
+            if (result.ec != std::errc{} || result.ptr != v.data() + v.size() ||
+                (outer ? dest < 0 || dest > 20 : dest != 0 && (dest < 8 || dest > 256))) {
+                std::fprintf(stderr, "nibbler: %s expects %s\n", a.c_str(), outer ? "0..20" : "0 or 8..256");
+                return 1;
+            }
+        }
         else if (a == "--copy-wide" && has) copy_wide = std::max(0, std::atoi(next().c_str()));
         else if (a == "--host-cache-gib" && has) host_cache_gib = std::max(0.0, std::atof(next().c_str()));
         else if (a == "--kv-disk-dir" && has) kv_disk_dir = next();
@@ -512,6 +527,8 @@ int main(int argc, char** argv) {
         es.prompt_fp4_bf16 = prompt_fp4_bf16;
         es.prompt_k8_min = prompt_k8_min;
         es.copy_wide = copy_wide;
+        es.batch_ecap = batch_ecap;
+        es.batch_ecap_outer = batch_ecap_outer;
         es.snap_stride = snap_stride;
         es.prompt_slice_ms = prompt_slice_ms;
         es.agent_slice_ms = agent_slice_ms;

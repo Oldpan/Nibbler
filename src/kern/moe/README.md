@@ -9,6 +9,26 @@ Interface: `moe.h` - `moe(layer, x, ldx, out, ldo, ncap, n_live, scratch, stream
 `moe_scratch(base, rows)` (rows 32 by default, or `kMoeMidRows` = 64), `moe_plans()`, `moe_interleave_gate_up()`; for
 prompt chunks `moe_prompt(...)` (below; f32 or x16 rows). Built on `src/kern/prod` (`prod_core.cuh`).
 
+## Optional expert budget for speculative decode
+
+`--batch-ecap B` enables **lossy**, batch-dependent routing for decode windows only.
+The default is 0 (disabled). Valid nonzero budgets are 8 through 256.
+`--batch-ecap-outer N` protects the first and last N layers, by default four
+at each end. The flag is independent of Ultra. It can affect a single writer.
+
+A slot's first row is its anchor. Each layer starts with ordinary Top-8 routing.
+If the union fits, every row retains its original weights. Otherwise all anchor
+experts survive, even if their union exceeds B. Fill remaining places by summing
+each non-anchor's Top-8 mixture weights divided by its slot's total window width
+(including its anchor and leaves). The smaller expert ID wins a tie. Recompute
+the other rows' Top-8 within this pool and close their rank-ordered FP32 sum at
+one. Anchor IDs and weights retain their original bits for the given input to
+this layer. Accepted speculative rows can change subsequent inputs, cached
+states and generated tokens. Disk cache keys include both settings when enabled.
+
+Run `kern_moe_tests cap` for 32, 64 and 128 row checks against an independently
+reconstructed pool. The ordinary `check` run includes these cases.
+
 ## Kernels (six PDL launches per call, all graph-capturable, no allocation)
 
 | # | Kernel | Matrix (K-plan C) | Output |

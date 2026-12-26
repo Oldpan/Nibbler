@@ -113,6 +113,8 @@ engine::CoreOptions core_options(const Settings& s) {
     o.ngram_cache_mib = s.ngram_cache_mib;
     o.gdn16 = s.gdn16;                    // 16-bit GDN state (Ultra mode, off by default)
     o.prompt_fp4 = s.prompt_fp4;
+    o.batch_ecap = s.batch_ecap;
+    o.batch_ecap_outer = s.batch_ecap_outer;
     o.prompt_fp4_dense = s.prompt_fp4_dense;
     o.prompt_fp4_moe = s.prompt_fp4_moe;
     o.prompt_gdn_ba_fp8 = s.prompt_gdn_ba_fp8;

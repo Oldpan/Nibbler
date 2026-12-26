@@ -204,6 +204,7 @@ struct Control {
     int32_t ds_n2;                  // a many-row window drafting for more than kDraftSlotsPerCall slots: those beyond
                                     // the first call's (its second draft_round call)
     int32_t pad[11];
+    kern::MoeAnchors anchors;
     int32_t ids[kRows];             // the window's tokens (hc kEmbed, accept)
     gdn::Slot gslot[kWS];
     qsa::Slot qslot[kQsaSlots];     // the window's slots, then one entry per leaf (from the window's slot count on)
@@ -1159,6 +1160,12 @@ Result<load::LoadPlan> Core::Impl::configure() {
     wide = opt.wide;
     if (wide != 0 && wide != 64 && wide != 128) return fail("wide must be 0, 64 or 128 rows, not {}", wide);
     if (wide && !chunk_cap) return fail("wide copy rounds need the prompt chunk path (prompt_chunk > 0)");
+    if ((opt.batch_ecap && (opt.batch_ecap < kern::kMoeTopK || opt.batch_ecap > kern::kMoeExperts)) ||
+        opt.batch_ecap_outer < 0 || opt.batch_ecap_outer > kLayers / 2)
+        return fail("invalid batch expert budget {} or outer layer count {}", opt.batch_ecap, opt.batch_ecap_outer);
+    if (opt.batch_ecap)
+        std::fprintf(stderr, "batch-ecap: lossy decode budget %d, outer %d, preserve all slot anchors\n",
+                     opt.batch_ecap, opt.batch_ecap_outer);
     // Ultra mode (README "Ultra mode")
     if (opt.ultra_accept_k < 0 || opt.ultra_accept_k > kTopK ||
         (opt.ultra_accept_k > 0 && !(opt.ultra_accept_alpha > 0.0 && opt.ultra_accept_alpha <= 1.0)))
@@ -3612,6 +3619,10 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         if (fam & kMoe) {
             kern::MoeLayer M = moe[l];
             if (debug) M.force = force_dev + 8 * l;
+            if (full && !debug && opt.batch_ecap) {
+                M.batch_ecap = kern::moe_layer_budget(l, kLayers, opt.batch_ecap_outer, opt.batch_ecap);
+                if (M.batch_ecap) M.anchors = &ctl_gpu->anchors;
+            }
             if (many && moe_mid && rows <= kern::kMoeMidRows) {   // 33..64 rows: moe() on its 64-row scratch (no route copy)
                 FP4_CUDA(kern::moe(M, X, kH, Y, kH, rows, nlive, moe_s, s));
                 count(3, 4);
@@ -4303,6 +4314,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     if (in.empty() || in.size() > static_cast<size_t>(kWS)) return fail("a window holds 1..{} slots, not {}", kWS, in.size());
     Control& c = *ctl;
     int n = 0, nl = 0;
+    if (opt.batch_ecap) c.anchors = {};
     // a many-row decode window (CoreOptions::wide) may hold up to rows_max rows: one slot without leaves or speculative
     // acceptance (a wide copy round), or several slots with multi_wide whose rows have no leaves and no masks (README
     // "Many-row windows of several slots": the many-row graphs have no leaf rings and pass no masks to the head);
@@ -4325,6 +4337,11 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
         const int W = static_cast<int>(wi.tokens.size());
         const int NL = static_cast<int>(wi.leaves.size());
         if (W < 1 || n + W + NL > cap) return fail("a window holds 1..{} rows", cap);
+        if (opt.batch_ecap && mode == Mode::decode) {
+            static_assert(kMaxWide <= 128);
+            c.anchors.bits[n >> 5] |= 1u << (n & 31);
+            std::fill_n(c.anchors.width + n, W + NL, static_cast<uint8_t>(W + NL));
+        }
         if (NL > 0) {   // the draft tree: leaves beside row 1 (README "Draft tree")
             if (mode != Mode::decode || W < 2 || wi.force_keep >= 0 || NL > gdn::kMaxLeaves)
                 return fail("leaves need a decode window of >= 2 rows without force_keep, at most {}", gdn::kMaxLeaves);
@@ -6026,6 +6043,9 @@ std::string Core::cache_fingerprint() const {
     s += m.w4 ? std::format("{} skip {}", m.w4_hash_got, m.w4_skip_list) : std::string("off");
     s += std::format("; swift-hybrid-v1 fp4_dense {} fp4_moe {} gdn_ba_fp8 {} fp4_bf16 {} fp4_cy_bf16 {}",
                      m.fp4_dense, m.fp4_moe, m.gdn_ba_fp8, m.fp4_bf16, m.fp4_cy_bf16);
+    // Accepted draft rows can be persisted with the conversation. Isolate
+    // lossy states by both knobs and preserve existing exact-cache keys.
+    if (m.opt.batch_ecap) s += std::format("; batch-ecap-v1 {} outer {}", m.opt.batch_ecap, m.opt.batch_ecap_outer);
     s += std::format("; page {} k16 {}; snapshot {} tail {} ple {} dkv {} dtag {} ring {} gdn {} drafter {}", m.page_b,
                      m.host_k16 ? qsa::kK16Page : 0, m.snap_bytes, m.snap_off_tail, m.snap_off_ple, m.snap_off_dkv,
                      m.snap_off_dtag, m.ring_rows, m.gfl, m.drafter ? 1 : 0);

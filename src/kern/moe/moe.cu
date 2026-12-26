@@ -407,12 +407,19 @@ cudaError_t by_groups(int groups, F&& f) {
 // ... + v_7) summed in rank order. Lane r < 8 gets expert e and weight w of rank r. Shared by the decode top-k
 // kernel and the prompt path, so a row routes the same in both.
 // CG: the logits come from other CTAs of the same launch (start_kernel): read them from L2 (ld.global.cg).
-template <bool CG = false>
-__device__ __forceinline__ void route_row(const float* l, int lane, const int* frow, int& e_out, float& w_out) {
+template <bool CG = false, bool Restricted = false>
+__device__ __forceinline__ void route_row(const float* l, int lane, const int* frow, int& e_out, float& w_out,
+                                          const int* keep = nullptr) {
     float p[8];
     float m = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) p[i] = CG ? __ldcg(l + lane + 32 * i) : l[lane + 32 * i], m = fmaxf(m, p[i]);
+    for (int i = 0; i < 8; ++i) {
+        const int e = lane + 32 * i;
+        p[i] = CG ? __ldcg(l + e) : l[e];
+        if constexpr (Restricted)
+            if (!keep[e]) p[i] = -INFINITY;
+        m = fmaxf(m, p[i]);
+    }
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     float s = 0.f;
@@ -440,7 +447,8 @@ __device__ __forceinline__ void route_row(const float* l, int lane, const int* f
         int be = 1 << 30;
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-            if (!(taken >> i & 1) && p[i] > bv) bv = p[i], be = lane + 32 * i;   // ascending e within a lane
+            if (!(taken >> i & 1) && p[i] > bv && (!Restricted || keep[lane + 32 * i]))
+                bv = p[i], be = lane + 32 * i;   // ascending e within a lane
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
             const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -460,6 +468,74 @@ __device__ __forceinline__ void route_row(const float* l, int lane, const int* f
         if (lane == k) vk = v[k], ek = e[k];
     e_out = ek;
     w_out = vk / sum;
+    if constexpr (Restricted) {
+        // Close the rank-ordered FP32 sum exactly, including underflow ties.
+        float prefix = 0.f;
+#pragma unroll
+        for (int k = 0; k < kMoeTopK - 1; ++k) {
+            const float part = fminf(v[k] / sum, 1.f - prefix);
+            if (lane == k) w_out = part;
+            prefix += part;
+        }
+        if (lane == kMoeTopK - 1) w_out = 1.f - prefix;
+    }
+}
+
+// One warp owns one row at a time. Its eight distinct experts can update
+// independent counters without atomics. Reduce the eight banks in warp order
+// so equal votes break by expert ID even on replay of a captured graph.
+struct CapScratch {
+    float partial[8][kMoeExperts];
+    float score[kMoeExperts];
+    int keep[kMoeExperts];
+};
+__device__ __noinline__ void cap_rows(const float* lg, int n, int* ids, float* wts, int* local, uint8_t* route,
+                                      int ld, const MoeAnchors* slots, int budget, CapScratch& tmp) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    for (int i = 0; i < 8; ++i) tmp.partial[i][t] = -1.f;
+    __syncthreads();
+    auto anchor = [&](int r) { return (slots->bits[r >> 5] >> (r & 31)) & 1u; };
+    for (int r = warp; r < n; r += 8) {
+        if (lane < 8) {
+            const int p = 8 * r + lane;
+            float& v = tmp.partial[warp][ids[p]];
+            // Use the actual Top-8 mixture probabilities. One slot has at most
+            // one unit of draft vote, irrespective of its speculative width.
+            v = fmaxf(v, 0.f) + (anchor(r) ? 1.e6f : wts[p] / slots->width[r]);
+        }
+        __syncwarp();
+    }
+    __syncthreads();
+    // Zero is a valid vote if a softmax tail underflows. Distinguish a
+    // zero-weight selection from an expert outside the original union.
+    float score = -1.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float v = tmp.partial[i][t];
+        if (v >= 0.f) score = fmaxf(score, 0.f) + v;
+    }
+    tmp.score[t] = score;
+    if (__syncthreads_count(score >= 0.f) <= budget) return;
+    // All anchor experts survive, including when there are more than budget.
+    int rank = 0;
+#pragma unroll 8
+    for (int e = 0; e < kMoeExperts; ++e)
+        rank += tmp.score[e] > score || (tmp.score[e] == score && e < t);
+    tmp.keep[t] = score >= 1.e6f || rank < budget;
+    __syncthreads();
+    for (int r = warp; r < n; r += 8) {
+        if (anchor(r)) continue;   // never rewrite an anchor's original bits
+        const int p = r * kMoeTopK + lane;
+        int e;
+        float w;
+        route_row<true, true>(lg + r * kMoeLogitsLd, lane, nullptr, e, w, tmp.keep);
+        if (lane < kMoeTopK) {
+            ids[p] = e;
+            wts[p] = w;
+            if (local) local[p] = e;
+            if (route) route[r * ld + lane] = static_cast<uint8_t>(e);
+        }
+    }
 }
 
 // 2. Top-8 and grouping, one CTA. Warp r < n: softmax over the 256 logits (f32, fixed sum tree), the 8 largest
@@ -472,7 +548,8 @@ __device__ __forceinline__ void route_row(const float* l, int lane, const int* f
 // R rows (32 or kMoeMidRows): the last router CTA of start_kernel (logits read from L2, route_row CG).
 template <int R>
 __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, float* wts, MoeJob* jobs, int* njobs,
-                                          int* nexp, const int* force, uint8_t* route, int route_ld) {
+                                          int* nexp, const int* force, uint8_t* route, int route_ld,
+                                          const MoeAnchors* anchors, int budget, float* scratch) {
     constexpr int kPairs = R * kMoeTopK, kPairWarps = kPairs / 32, kPer = kPairs / 256;   // pairs per thread: 1 or 2
     constexpr int kExpWarps = kMoeExperts / 32;
     static_assert(kPer >= 1 && kPairs % 256 == 0);
@@ -502,6 +579,10 @@ __device__ __forceinline__ void topk_body(const float* lg, int n, int* idx, floa
         }
     }
     __syncthreads();
+    if (anchors && n * kMoeTopK > budget && anchors->bits[0] && !frozen && !force) {
+        cap_rows(lg, n, idx, wts, sidx, route, route_ld, anchors, budget, *reinterpret_cast<CapScratch*>(scratch));
+        __syncthreads();
+    }
     // pair q = t + 256 h (pair warp q / 32): its expert, the lanes of its warp with the same expert, their count
     bool live[kPer];
     int pe[kPer];
@@ -576,6 +657,8 @@ struct StartTopk {
     unsigned* cnt;
     uint8_t* route;
     int route_ld;
+    const MoeAnchors* anchors;
+    int budget;
 };
 // SF: the shared stage's format (kSfBf16, kSfK8, kSfNvfp4: MoeLayer::sh_gu4, 4 steps per load). R: the call's most
 // rows (32, or kMoeMidRows with two 32-row slices per tile: pr.sl = ps.sl = 2).
@@ -600,7 +683,7 @@ __global__ void __launch_bounds__(256) start_kernel(RouterP pr, SP ps, int K, in
     __threadfence();
     ptx::pdl_wait();   // (returned already in run: n_live is the previous kernels')
     topk_body<R>(pr.lg, tk.n_live ? min(tk.ncap, *tk.n_live) : tk.ncap, tk.idx, tk.wts, tk.jobs, tk.njobs, tk.nexp,
-                 tk.force, tk.route, tk.route_ld);
+                 tk.force, tk.route, tk.route_ld, tk.anchors, tk.budget, sm);
 }
 
 struct Shape {
@@ -682,7 +765,8 @@ cudaError_t start(const RouterP& pr, const SP& ps, int cr, int cs, int ncap, con
     // (a call of up to kMoeMidRows rows: the same CTAs, each running its tile for both 32-row slices, pr.sl = ps.sl = 2)
     const int rctas = (17 + shr.groups - 1) / shr.groups, sctas = (64 + shs.groups - 1) / shs.groups;
     const int nt = (std::min(ncap, kMoeMaxRows) + 7) / 8;
-    const size_t smem = std::max(smem_bytes(nt, cr, 8), smem_bytes(nt, cs, 8));
+    size_t smem = std::max(smem_bytes(nt, cr, 8), smem_bytes(nt, cs, 8));
+    if (tk.anchors) smem = std::max(smem, sizeof(CapScratch));
     auto go = [&](auto nt_c, auto gr_c, auto gs_c) {
         constexpr int NT = decltype(nt_c)::value, GR = decltype(gr_c)::value, GS = decltype(gs_c)::value;
         if constexpr (NT == 4)
@@ -994,6 +1078,28 @@ __global__ void __launch_bounds__(256) p_route_kernel(const float* lg, int ncap,
     }
 }
 
+// A wide decode graph uses the grouped product. Finish all its routes
+// in a single CTA before p_plan_kernel reads the expert counts.
+__global__ void __launch_bounds__(256) wide_cap_kernel(const float* lg, int ncap, const int* n_live, int* ids,
+                                                       float* wts, int* cnt, const MoeAnchors* anchors, int budget) {
+    ptx::pdl_trigger();
+    ptx::pdl_wait();
+    __shared__ CapScratch tmp;
+    const int n = n_live ? min(ncap, *n_live) : ncap;
+    const int lane = threadIdx.x & 31;
+    for (int r = threadIdx.x >> 5; r < n; r += 8) {
+        int e;
+        float w;
+        route_row(lg + r * kMoeLogitsLd, lane, nullptr, e, w);
+        if (lane < kMoeTopK) ids[r * 8 + lane] = e, wts[r * 8 + lane] = w;
+    }
+    __syncthreads();
+    if (anchors->bits[0] && n * kMoeTopK > budget)
+        cap_rows(lg, n, ids, wts, nullptr, nullptr, 0, anchors, budget, tmp);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n * kMoeTopK; i += blockDim.x) atomicAdd(cnt + ids[i], 1);
+}
+
 // One CTA, thread e = expert: slot ranges (experts ascending), the column tiles of every expert, the scatter cursors.
 __global__ void __launch_bounds__(256) p_plan_kernel(const int* cnt, int* cursor, ExpertTile* qt, int* nq, int* qdone,
                                                      int bn) {
@@ -1108,7 +1214,8 @@ cudaError_t moe(const MoeLayer& L, const float* x, int ldx, float* out, int ldo,
     RouterP rp{};
     rp.n_live = n_live, rp.n = ncap, rp.sl = sl, rp.wr = u8(L.router), rp.wg = u8(L.gate_vec), rp.x = x, rp.ldx = ldx,
     rp.lg = s.logits;
-    const StartTopk tk{n_live, ncap, s.idx, s.w, s.jobs, s.njobs, s.nexp, L.force, s.start_cnt, L.route, L.route_ld};
+    const StartTopk tk{n_live, ncap, s.idx, s.w, s.jobs, s.njobs, s.nexp, L.force, s.start_cnt, L.route, L.route_ld,
+                       L.batch_ecap > 0 ? L.anchors : nullptr, L.batch_ecap};
     if (k8) {   // router, top-k and shared gate+up side by side in one launch (start_kernel)
         SharedGu8P p{};
         p.n_live = n_live, p.n = ncap, p.sl = sl, p.w = L.sh_gu8.w, p.scale = L.sh_gu8.scale, p.x = x, p.ldx = ldx, p.hs = s.hs,
@@ -1432,7 +1539,11 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
         p.wr = u8(L.router), p.wg = u8(L.gate_vec), p.xb = xb, p.ldx = ld16, p.lg = s.logits;
         if ((e = tilecore::launch<TileCfg<kBF16, 8>>(p, kMoeHidden, grid, st, pdl)) != cudaSuccess) return e;
     }
-    if ((e = launch(p_route_kernel, (ncap + 7) / 8, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
+    if (L.batch_ecap > 0 && L.anchors && !L.force && ncap <= 128) {
+        e = launch(wide_cap_kernel, 1, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
+                   s.idx, s.w, s.cnt, L.anchors, L.batch_ecap);
+        if (e != cudaSuccess) return e;
+    } else if ((e = launch(p_route_kernel, (ncap + 7) / 8, 256, 0, st, pdl, static_cast<const float*>(s.logits), ncap, n_live,
                     L.force, s.idx, s.w, s.cnt)) != cudaSuccess)
         return e;
     if ((e = launch(p_plan_kernel, 1, 256, 0, st, pdl, static_cast<const int*>(s.cnt), s.cursor, qt, s.nq, s.qdone,

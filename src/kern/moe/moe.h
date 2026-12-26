@@ -29,6 +29,16 @@ inline constexpr size_t kMoeDnCodeBytes = 2048ull * 512 / 2, kMoeDnScaleBytes = 
 // The same scales as sc5 codes (MoeLayer::sc5; src/kern/prod/sc5.h): 64 tiles of 1,296 bytes, 128 of 336.
 inline constexpr size_t kMoeGuSc5Bytes = 64ull * (16 + 8 * 128 + 4 * 64), kMoeDnSc5Bytes = 128ull * (16 + 2 * 128 + 64);
 
+// Decode-only control, in device memory. Bit r identifies the first row
+// of a slot. Zero mask disables capping (prompt and score replays).
+struct MoeAnchors {
+    uint32_t bits[4];
+    uint8_t width[128];
+};
+inline constexpr int moe_layer_budget(int layer, int layers, int outer, int budget) {
+    return layer >= outer && layer < layers - outer ? budget : 0;
+}
+
 // One layer's weights on the device.
 struct MoeLayer {
     const void* router = nullptr;    // mlp.gate.weight, BF16 [256][2048] as shipped
@@ -91,6 +101,9 @@ struct MoeLayer {
     int sc5 = 0;
     const void* gu_ovf = nullptr;
     const void* dn_ovf = nullptr;
+    // Optional lossy speculative routing. For windows up to 128 rows only.
+    const MoeAnchors* anchors = nullptr;
+    int batch_ecap = 0;
 };
 // Bytes of one activation row in the k4x2 form (MoeLayer::a4): K code bytes (per 64-value step 64 bytes, lane t's 16
 // at 16 t: term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1 the same; nibble i = value 8t+i), then K / 8 bytes of

@@ -396,6 +396,7 @@ struct Settings {
                                     // default (a program that fills the GPU later can leave the pool short)
     bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
     int32_t ngram_cache_mib = 1024; // its page cache
+    int32_t batch_ecap = 0, batch_ecap_outer = 4;   // opt-in lossy decode routing
     int32_t gdn16 = -1;             // 16-bit GDN state (engine::CoreOptions::gdn16; Ultra mode, lossy): 1 bf16, 2 f16,
                                     // 0 off, -1: NIBBLER_GDN16, else off
     // Ultra mode (src/engine/README.md "Ultra mode", docs/LEVERS.md U1, U10): lossy speed levers behind one master

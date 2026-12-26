@@ -238,6 +238,108 @@ struct Run {
 
 bool same(const float* a, const float* b, size_t n) { return std::memcmp(a, b, n * 4) == 0; }
 
+// Independent reconstruction of the pool from the uncapped device outputs.
+// Exercise both decode bucket sizes and the grouped wide-copy graph.
+void cap_check(const kt::Ckpt& ck) {
+    Weights W = load_layer(ck, 20);
+    W.L.yfmt = kMoeYf16;
+    W.L.a8 = 2;
+    sc5_apply(W, nullptr, false);
+    int errors = 0, changed = 0;
+    for (int l = 0; l < 40; ++l)
+        errors += moe_layer_budget(l, 40, 4, 32) != (l >= 4 && l < 36 ? 32 : 0);
+    for (int n : {32, 64, 128}) {
+        std::vector<float> x(n * 2048);
+        kt::Rng rng{12345};
+        for (float& v : x) v = static_cast<float>(rng.gauss());
+        std::vector<int> rows(n);
+        for (int i = 0; i < n; ++i) rows[i] = i;
+        Run run(std::min(n, 64));
+        auto evaluate = [&](const MoeLayer& l) {
+            if (n <= 64) return run.go(l, x, rows, n);
+            float* input = kt::dev_upload(x);
+            float* output;
+            void* mem;
+            CK(cudaMalloc(&output, x.size() * 4));
+            CK(cudaMalloc(&mem, moe_prompt_scratch_bytes(n, l.yfmt)));
+            const MoePromptScratch ps = moe_prompt_scratch(mem, n, l.yfmt);
+            CK(moe_prompt(l, input, 2048, output, 2048, n, nullptr, ps, nullptr, false));
+            Result v;
+            v.idx = kt::dev_download(ps.idx, n * 8);
+            v.w = kt::dev_download(ps.w, n * 8);
+            v.out = kt::dev_download(output, x.size());
+            CK(cudaFree(input));
+            CK(cudaFree(output));
+            CK(cudaFree(mem));
+            return v;
+        };
+        const Result ref = evaluate(W.L);
+        MoeAnchors a{};
+        for (int r = 0; r < n;) {
+            a.bits[r >> 5] |= 1u << (r & 31);
+            const int width = std::min(n - r, r == 0 ? 3 : n / 4 + 1);
+            for (int i = 0; i < width; ++i) a.width[r++] = static_cast<uint8_t>(width);
+        }
+        MoeLayer l = W.L;
+        l.anchors = kt::dev_upload(std::vector<MoeAnchors>{a});
+        auto is_anchor = [&](int r) { return (a.bits[r >> 5] >> (r & 31)) & 1u; };
+        float bank[8][256]{}, score[256]{};
+        for (int p = 0; p < n * 8; ++p) {
+            const int r = p / 8;
+            bank[r % 8][ref.idx[p]] += is_anchor(r) ? 1.e6f : ref.w[p] / a.width[r];
+        }
+        for (int e = 0; e < 256; ++e)
+            for (int w = 0; w < 8; ++w) score[e] += bank[w][e];
+        for (int b : {0, 256, 8, 32, 40, 44}) {
+            l.batch_ecap = b;
+            const Result v = evaluate(l);
+            if (b == 0 || b == 256) {
+                errors += ref.idx != v.idx || !same(ref.w.data(), v.w.data(), n * 8) ||
+                          !same(ref.out.data(), v.out.data(), x.size());
+                continue;
+            }
+            bool keep[256]{};
+            int kept = 0, anchors = 0;
+            for (int e = 0; e < 256; ++e) {
+                int rank = 0;
+                for (int j = 0; j < 256; ++j)
+                    rank += score[j] > score[e] || (score[j] == score[e] && j < e);
+                anchors += score[e] >= 1.e6f;
+                keep[e] = rank < b || score[e] >= 1.e6f;
+                kept += keep[e];
+            }
+            errors += kept != std::max(b, anchors);
+            for (int r = 0; r < n; ++r) {
+                if (is_anchor(r)) {
+                    errors += std::memcmp(&ref.idx[r * 8], &v.idx[r * 8], 32) != 0 ||
+                              !same(&ref.w[r * 8], &v.w[r * 8], 8) ||
+                              !same(&ref.out[r * 2048], &v.out[r * 2048], 2048);
+                    continue;
+                }
+                float sum = 0.f;
+                for (int k = 0; k < 8; ++k) {
+                    const int p = r * 8 + k, e = v.idx[p];
+                    errors += e < 0 || e >= 256 || !keep[e] || !(v.w[p] >= 0.f);
+                    for (int j = 0; j < k; ++j) errors += e == v.idx[r * 8 + j];
+                    sum += v.w[p];
+                    changed += ref.idx[p] != e;
+                }
+                errors += sum != 1.f;
+            }
+            std::printf("cap rows=%d B=%d anchors=%d kept=%d errors=%d\n", n, b, anchors, kept, errors);
+        }
+        // Prompt and score replay of a graph containing the optional branch.
+        CK(cudaMemset(const_cast<MoeAnchors*>(l.anchors), 0, sizeof(a)));
+        const Result replay = evaluate(l);
+        errors += ref.idx != replay.idx || !same(ref.w.data(), replay.w.data(), n * 8) ||
+                  !same(ref.out.data(), replay.out.data(), x.size());
+        CK(cudaFree(const_cast<MoeAnchors*>(l.anchors)));
+    }
+    W.release();
+    if (!changed || errors) g_fail = 1;
+    std::printf("cap: %d draft ranks changed, %d errors\n", changed, errors);
+}
+
 void check_layer(const kt::Ckpt& ck, int layer, bool identity) {
     const Fixture fx = read_fixture(layer);
     Weights W = load_layer(ck, layer);
@@ -1523,7 +1625,9 @@ int main(int argc, char** argv) {
         std::printf("INFO K-plans (chains): router %d, shared gate+up %d, shared down %d, routed gate+up %d, routed down %d\n",
                     p.router, p.sh_gu, p.sh_down, p.gu, p.dn);
     }
+    if (mode == "cap") cap_check(ck);
     if (mode == "all" || mode == "check") {
+        cap_check(ck);
         check_layer(ck, 0, true);
         check_layer(ck, 20, false);
     }

@@ -246,6 +246,8 @@ struct CoreOptions {
     // on TMA (docs/LEVERS.md 23), the GDN scan and the attention writing out_proj's / o_proj's int8 rows in dense_a8
     // prompt chunks (prompt_qfuse, 26; NIBBLER_QFUSE=0 / gdn / attn only for forward_tests prompt qfuse), pick's
     // partitioned pass in deep decode windows (32) and the routed experts' scales as sc5 codes (66).
+    // Lossy decode-only expert budget. Always retain each slot's anchor experts.
+    int batch_ecap = 0, batch_ecap_outer = 4;
     // Ultra mode (README "Ultra mode", the server's --ultra): lossy speed levers, all 0 = off (the bits of master).
     int ultra_accept_k = 0;         // lossy acceptance (kernels.h AcceptArgs::relax_k): greedy rows keep a refused draft
     double ultra_accept_alpha = 0;  // among their top k whose probability is >= alpha times the best's (0 < alpha <= 1)
