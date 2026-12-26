@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <mutex>
 
 namespace {
 FILE* output = nullptr;
+std::mutex output_mutex;
 
 void check(CUptiResult rc) {
     if (rc == CUPTI_SUCCESS) return;
@@ -33,6 +35,11 @@ void CUPTIAPI request(uint8_t** buffer, size_t* bytes, size_t* limit) {
 }
 
 void CUPTIAPI complete(CUcontext ctx, uint32_t stream, uint8_t* buffer, size_t, size_t valid) {
+    std::lock_guard lock(output_mutex);
+    if (!output) {
+        std::free(buffer);
+        return;
+    }
     CUpti_Activity* rec = nullptr;
     while (valid) {
         auto rc = cuptiActivityGetNextRecord(buffer, valid, &rec);
@@ -51,8 +58,15 @@ void CUPTIAPI complete(CUcontext ctx, uint32_t stream, uint8_t* buffer, size_t, 
 }
 
 void finish() {
-    check(cuptiActivityFlushAll(1));
-    std::fflush(output);
+    // The driver can already be shutting down. A flush can call complete()
+    // synchronously, so only take the writer lock after the API returns.
+    const auto periodic = cuptiActivityFlushPeriod(0);
+    const auto flush = cuptiActivityFlushAll(1);
+    if (periodic != CUPTI_SUCCESS || flush != CUPTI_SUCCESS)
+        std::fprintf(stderr, "activity probe: final flush failed (%d, %d)\n", periodic, flush);
+    std::lock_guard lock(output_mutex);
+    if (output && std::fclose(output)) std::perror("activity probe: close");
+    output = nullptr;
 }
 }  // namespace
 

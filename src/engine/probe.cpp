@@ -120,6 +120,8 @@ Result<> Probe::round(int bucket, int pos, std::span<const WindowIn> in, std::sp
         std::vector<int> ids(kLayers * rows * 8);
         const size_t pitch = rows * 8 * sizeof(int);
         FP4_CUDA(cudaMemcpy2D(ids.data(), pitch, route_, kMaxWide * 8 * sizeof(int), pitch, kLayers, cudaMemcpyDeviceToHost));
+        for (int id : ids)
+            if (id < 0 || id > 255) return fail("probe: expert {} does not fit in routes.u8", id);
         std::vector<uint8_t> compact(ids.begin(), ids.end());
         if (!routes_.write(reinterpret_cast<const char*>(compact.data()), compact.size())) return fail("probe: writing routes");
     }

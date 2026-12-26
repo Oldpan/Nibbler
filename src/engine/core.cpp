@@ -402,14 +402,14 @@ bool test_open_oom(std::string_view at) {
 constexpr double kChunkTimeoutMs = 120000.0;
 
 struct Core::Impl {
-#ifdef NIBBLER_ENABLE_PROBES
-    std::unique_ptr<Probe> probe;
-#endif
     ~Impl();
     CoreOptions opt;
     gpu::DeviceInfo dev;
     std::unique_ptr<gpu::Arena> arena;
     gpu::Stream stream;
+#ifdef NIBBLER_ENABLE_PROBES
+    std::unique_ptr<Probe> probe;
+#endif
     std::unique_ptr<load::Weights> w;
     gpu::DoneWord done;
     std::string report;
