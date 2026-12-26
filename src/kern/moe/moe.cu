@@ -1470,13 +1470,15 @@ cudaError_t moe_prompt_impl(const MoeLayer& L, const float* x, int ldx, const ui
 
 cudaError_t moe_prompt(const MoeLayer& L, const float* x, int ldx, float* out, int ldo, int ncap, const int* n_live,
                        const MoePromptScratch& s, cudaStream_t st, bool pdl) {
-    if (ncap < 1 || ncap > s.nmax || !x || !out || ldx < kMoeHidden || ldo < kMoeHidden || ldx % 4) return cudaErrorInvalidValue;
+    if (ncap < 1 || ncap > s.nmax || !x || (!out && !s.out_bf16) ||
+        ldx < kMoeHidden || ldo < kMoeHidden || ldx % 4) return cudaErrorInvalidValue;
     return moe_prompt_impl(L, x, ldx, nullptr, nullptr, 0, out, ldo, ncap, n_live, s, st, pdl);
 }
 
 cudaError_t moe_prompt(const MoeLayer& L, const uint16_t* xb, const uint16_t* xh, int ldx, float* out, int ldo, int ncap,
                        const int* n_live, const MoePromptScratch& s, cudaStream_t st, bool pdl) {
-    if (ncap < 1 || ncap > s.nmax || !xb || !xh || !out || ldx < kMoeHidden || ldo < kMoeHidden || ldx % 8) return cudaErrorInvalidValue;
+    if (ncap < 1 || ncap > s.nmax || !xb || !xh || (!out && !s.out_bf16) ||
+        ldx < kMoeHidden || ldo < kMoeHidden || ldx % 8) return cudaErrorInvalidValue;
     return moe_prompt_impl(L, nullptr, 0, xb, xh, ldx, out, ldo, ncap, n_live, s, st, pdl);
 }
 

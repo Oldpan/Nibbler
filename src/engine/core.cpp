@@ -4065,7 +4065,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             const QsaLayer& a = qsa[qsa_index[l]];
             auto pq = [&](const kern::K8Matrix& m8, const kern::ProdMatrix& m, const kern::W17Matrix& mw17, float* y,
                           int ldy) -> Result<void> {
-                if (pk8 && mw17.w && !dfake8) return prod_w17x(mw17, y, ldy);
+                if (pk8 && mw17.w && !dfake8) return prod_w17x(mw17, cproj, ldy, static_cast<int>(y - cproj));
                 return m8.w && !nvfp4(m, m8, mw17) ? prod8x(m8, y, ldy) : prod16(m, y, ldy);
             };
             if (tail_dead && l == kLayers - 1 && !tap) {
@@ -4126,12 +4126,12 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
             kern::MoeLayer M = moe[l];
             M.force = sio_dev.force + static_cast<size_t>(l) * chunk_cap * 8;
             M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, prompt_moe, s));
+            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cy16 ? nullptr : cY, kH, rows, nlive, prompt_moe, s));
             FP4_CUDA(copy_words(moe_ps.idx, sio_dev.experts + static_cast<size_t>(l) * chunk_cap * 8, rows * 8, s));
         } else {
             kern::MoeLayer M = moe[l];
             M.a4 = (pk8 && fp4_moe) ? 2 : (k4x2 && pk8) ? 1 : 0;
-            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cY, kH, rows, nlive, prompt_moe, s));
+            FP4_CUDA(kern::moe_prompt(M, moe_ps.xb, moe_ps.xh, kH, cy16 ? nullptr : cY, kH, rows, nlive, prompt_moe, s));
         }
         fold_y16 = cy16;
         FP4_TRY(hacc(l, 3, kern::kMoeInner, moe_ps.hs));   // the shared expert's hs (bf16 for the K8 one)
