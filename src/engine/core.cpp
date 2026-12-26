@@ -1003,7 +1003,6 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
     if (opt.prompt_chunk > 0 && chunk_cap != opt.prompt_chunk)
         return fail("prompt_chunk must be 0 or one of 64, 256, 1024, 4096, 8192, 16384, not {}", opt.prompt_chunk);
-    ctile = std::min(256, std::max(chunk_cap, 1));
     // joint chunks (lever 21): several slots, the chunk path; NIBBLER_JOINT_READ=0 (Batch's switch for joint reads)
     // builds none. Not in score mode (its chunks are one sequence's by design).
     joint_slots = 0;
@@ -1237,6 +1236,17 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_QSA_KEY16: {} (0, 1)", e);
         key16 = std::string_view(e) == "1";
     }
+    // Deep Key16 prompts share each sweep of the gathered keys over more rows.
+    // Plan the whole FP32 fallback tile before allocating the KV pool.
+    int tile = kv8 && key16 && ld_scores > 32768 ? 1024 : 256;
+    if (const char* e = std::getenv("NIBBLER_QSA_TILE_ROWS"); e && *e) {
+        const std::string_view value(e);
+        if (value == "256") tile = 256;
+        else if (value == "512") tile = 512;
+        else if (value == "1024") tile = 1024;
+        else return fail("NIBBLER_QSA_TILE_ROWS: expected 256, 512 or 1024");
+    }
+    ctile = std::min(tile, std::max(chunk_cap, 1));
     // on-demand KV memory (docs/LEVERS.md 50, README "On-demand KV memory"): CoreOptions::kv_on_demand (off by
     // default), NIBBLER_KV_VMM=1 / 0 over it
     kv_vmm = opt.kv_on_demand;

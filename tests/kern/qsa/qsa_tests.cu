@@ -1020,7 +1020,7 @@ void test_case(Gpu& G, const char* name, const std::vector<SlotSpec>& spec, int 
 }
 
 // ---- prompt chunks: every row as if it were run one at a time --------------------------------------------------
-constexpr int kPromptCap = 4096, kPromptTileMax = 256;
+constexpr int kPromptCap = 4096, kPromptTileMax = 1024;
 
 struct PromptBufs {   // scratch for one prompt chunk of up to kPromptCap rows (allocated on first use)
     float *proj = nullptr, *qn = nullptr, *iq = nullptr, *out = nullptr, *rwin = nullptr, *scores = nullptr;
@@ -2480,6 +2480,8 @@ int main(int argc, char** argv) {
         test_prompt(G, "prompt 40001..40200, tile 128, keys near f16's top", 41, 40001, 200, 128, 0, 3);
         test_prompt(G, "prompt 40001..40300, tile 256, one key", 40, 40001, 300, 256, 0, 2);
         test_prompt(G, "prompt 40001..40200, tile 128, infinite f16 keys", 42, 40001, 200, 128, 0, 4);
+        test_prompt(G, "page edge, tile 512, partial last tile", 43, 65533, 523, 512);
+        test_prompt(G, "page edge, tile 1024, partial last tile", 44, 65533, 1031, 1024);
     }
     if (mode == "prompt16") {   // the prompt cases with Layer::a16 (kv8 only: NIBBLER_STAGE2=kv8)
         if (!g_kv8) check(false, "prompt16 needs kv8 pages (NIBBLER_STAGE2=kv8)");
@@ -2502,7 +2504,9 @@ int main(int argc, char** argv) {
     }
     if (mode == "tprompt" && argc > 2) {   // tprompt <ctx> [tile]: one chunk of 4,096 rows ending at ctx
         const int ctx = std::atoi(argv[2]);
-        time_prompt(G, ctx, std::min(ctx, 4096), argc > 3 ? std::atoi(argv[3]) : 256);
+        const int tile = argc > 3 ? std::atoi(argv[3]) : 256;
+        if (tile <= 0 || tile > kPromptTileMax) return 2;
+        time_prompt(G, ctx, std::min(ctx, 4096), tile);
     } else if (mode == "tprompt" || mode == "all") {
         for (int ctx : {2048, 4096, 8192, 32768}) time_prompt(G, ctx, std::min(ctx, 4096), 256);
         time_prompt(G, 4096, 4096, 64);
